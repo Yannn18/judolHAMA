@@ -1,0 +1,377 @@
+package fetch
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestProfileHeaders(t *testing.T) {
+	tests := []struct {
+		name     string
+		profile  Profile
+		expected string
+	}{
+		{
+			name:     "browser",
+			profile:  ProfileBrowser,
+			expected: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		},
+		{
+			name:     "googlebot",
+			profile:  ProfileGooglebot,
+			expected: "Googlebot/2.1",
+		},
+		{
+			name:     "mobile-google",
+			profile:  ProfileMobileGoogle,
+			expected: "Mobile Safari/537.36 (compatible; Googlebot/2.1",
+		},
+		{
+			name:     "unknown defaults to browser",
+			profile:  Profile("unknown"),
+			expected: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			headers := profileHeaders(tt.profile)
+			ua := headers.Get("User-Agent")
+			if !contains(ua, tt.expected) {
+				t.Errorf("User-Agent = %q, want to contain %q", ua, tt.expected)
+			}
+		})
+	}
+}
+
+func contains(s, substr string) bool {
+	return len(s) >= len(substr) && (s == substr || find(s, substr))
+}
+
+func find(s, substr string) bool {
+	for i := 0; i <= len(s)-len(substr); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
+}
+
+func TestIsTextContentType(t *testing.T) {
+	tests := []struct {
+		name     string
+		content  string
+		expected bool
+	}{
+		{"text/html", "text/html", true},
+		{"text/html with charset", "text/html; charset=utf-8", true},
+		{"text/plain", "text/plain", true},
+		{"text/css", "text/css", true},
+		{"application/xhtml+xml", "application/xhtml+xml", true},
+		{"application/xml", "application/xml", true},
+		{"application/json", "application/json", true},
+		{"application/javascript", "application/javascript", true},
+		{"application/ecmascript", "application/ecmascript", true},
+		{"application/x-javascript", "application/x-javascript", true},
+		{"image/png", "image/png", false},
+		{"application/octet-stream", "application/octet-stream", false},
+		{"video/mp4", "video/mp4", false},
+		{"empty", "", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isTextContentType(tt.content)
+			if result != tt.expected {
+				t.Errorf("isTextContentType(%q) = %v, want %v", tt.content, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	f := &Fetcher{}
+
+	tests := []struct {
+		name        string
+		ip          string
+		allowPriv   bool
+		blockList   map[string]bool
+		wantBlocked bool
+	}{
+		{"loopback IPv4", "127.0.0.1", false, nil, true},
+		{"loopback IPv6", "::1", false, nil, true},
+		{"private 10.x", "10.0.0.1", false, nil, true},
+		{"private 172.16-31", "172.16.0.1", false, nil, true},
+		{"private 172.32 (not private)", "172.32.0.1", false, nil, false},
+		{"private 192.168", "192.168.1.1", false, nil, true},
+		{"CGNAT 100.64-127", "100.64.0.1", false, nil, true},
+		{"CGNAT 100.63 (not CGNAT)", "100.63.0.1", false, nil, false},
+		{"multicast", "224.0.0.1", false, nil, true},
+		{"reserved", "240.0.0.1", false, nil, true},
+		{"broadcast", "255.255.255.255", false, nil, true},
+		{"zero network", "0.0.0.1", false, nil, true},
+		{"link-local IPv4", "169.254.0.1", false, nil, true},
+		{"public IPv4", "8.8.8.8", false, nil, false},
+		{"public IPv4", "1.1.1.1", false, nil, false},
+		{"IPv6 unique local", "fc00::1", false, nil, true},
+		{"IPv6 link-local", "fe80::1", false, nil, true},
+		{"IPv6 public", "2001:4860:4860::8888", false, nil, false},
+		{"allowed with allowPrivate", "10.0.0.1", true, nil, false},
+		{"blocked by explicit list", "8.8.8.8", false, map[string]bool{"8.8.8.8": true}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ip := net.ParseIP(tt.ip)
+			if ip == nil {
+				t.Fatalf("invalid IP: %s", tt.ip)
+			}
+			blocked := f.isBlockedIP(ip, tt.allowPriv, tt.blockList)
+			if blocked != tt.wantBlocked {
+				t.Errorf("isBlockedIP(%s, %v, %v) = %v, want %v", tt.ip, tt.allowPriv, tt.blockList, blocked, tt.wantBlocked)
+			}
+		})
+	}
+}
+
+func TestNewFetcher(t *testing.T) {
+	config := DefaultFetcherConfig()
+	f := NewFetcher(config)
+
+	if f.maxBody != config.MaxBody {
+		t.Errorf("maxBody = %d, want %d", f.maxBody, config.MaxBody)
+	}
+	if f.maxRedirects != config.MaxRedirects {
+		t.Errorf("maxRedirects = %d, want %d", f.maxRedirects, config.MaxRedirects)
+	}
+	if len(f.profiles) != len(config.Profiles) {
+		t.Errorf("profiles = %v, want %v", f.profiles, config.Profiles)
+	}
+	if f.allowPrivate != config.AllowPrivate {
+		t.Errorf("allowPrivate = %v, want %v", f.allowPrivate, config.AllowPrivate)
+	}
+}
+
+func TestFetch_Success(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("<html><body>Hello World</body></html>"))
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.AllowPrivate = true
+	config.Profiles = []Profile{ProfileBrowser}
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+
+	if result.StatusCode != http.StatusOK {
+		t.Errorf("StatusCode = %d, want %d", result.StatusCode, http.StatusOK)
+	}
+	if !contains(result.Body, "Hello World") {
+		t.Errorf("Body = %q, want to contain 'Hello World'", result.Body)
+	}
+	if result.ContentType != "text/html" {
+		t.Errorf("ContentType = %q, want 'text/html'", result.ContentType)
+	}
+	if result.Profile != ProfileBrowser {
+		t.Errorf("Profile = %v, want %v", result.Profile, ProfileBrowser)
+	}
+	if result.Error != nil {
+		t.Errorf("Error = %v, want nil", result.Error)
+	}
+}
+
+func TestFetch_NonTextContent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("fake png data"))
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.AllowPrivate = true
+	config.Profiles = []Profile{ProfileBrowser}
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	if err != ErrNonTextContent {
+		t.Errorf("Error = %v, want %v", err, ErrNonTextContent)
+	}
+	if result.Error != ErrNonTextContent {
+		t.Errorf("Result.Error = %v, want %v", result.Error, ErrNonTextContent)
+	}
+	if result.StatusCode != http.StatusOK {
+		t.Errorf("StatusCode = %d, want %d", result.StatusCode, http.StatusOK)
+	}
+}
+
+func TestFetch_MaxBodyExceeded(t *testing.T) {
+	largeBody := strings.Repeat("x", 10000) // 10KB
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(largeBody))
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.AllowPrivate = true
+	config.MaxBody = 100 // 100 bytes limit
+	config.Profiles = []Profile{ProfileBrowser}
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	if err != ErrMaxBodyExceeded {
+		t.Errorf("Error = %v, want %v", err, ErrMaxBodyExceeded)
+	}
+	if result.Error != ErrMaxBodyExceeded {
+		t.Errorf("Result.Error = %v, want %v", result.Error, ErrMaxBodyExceeded)
+	}
+}
+
+func TestFetch_Redirect(t *testing.T) {
+	redirectURL := ""
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/final" {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("<html>Final</html>"))
+			return
+		}
+		if redirectURL == "" {
+			redirectURL = server.URL + "/final"
+		}
+		http.Redirect(w, r, redirectURL, http.StatusFound)
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.AllowPrivate = true
+	config.MaxRedirects = 5
+	config.Profiles = []Profile{ProfileBrowser}
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+
+	if result.StatusCode != http.StatusOK {
+		t.Errorf("StatusCode = %d, want %d", result.StatusCode, http.StatusOK)
+	}
+	if !result.Redirected {
+		t.Error("Redirected should be true")
+	}
+	if !contains(result.Body, "Final") {
+		t.Errorf("Body = %q, want to contain 'Final'", result.Body)
+	}
+}
+
+func TestFetch_TooManyRedirects(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, server.URL+"/loop", http.StatusFound)
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.AllowPrivate = true
+	config.MaxRedirects = 2
+	config.Profiles = []Profile{ProfileBrowser}
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	if !errors.Is(err, ErrTooManyRedirects) {
+		t.Errorf("Error = %v, want %v", err, ErrTooManyRedirects)
+	}
+	if !errors.Is(result.Error, ErrTooManyRedirects) {
+		t.Errorf("Result.Error = %v, want %v", result.Error, ErrTooManyRedirects)
+	}
+}
+
+func TestFetchAll(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("<html>Test</html>"))
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.AllowPrivate = true
+	config.Profiles = []Profile{ProfileBrowser, ProfileGooglebot}
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	results, err := f.FetchAll(ctx, server.URL)
+	if err != nil {
+		t.Fatalf("FetchAll failed: %v", err)
+	}
+
+	if len(results) != 2 {
+		t.Errorf("Expected 2 results, got %d", len(results))
+	}
+	for _, profile := range []Profile{ProfileBrowser, ProfileGooglebot} {
+		result := results[profile]
+		if result == nil {
+			t.Errorf("Missing result for profile %v", profile)
+			continue
+		}
+		if result.StatusCode != http.StatusOK {
+			t.Errorf("Profile %v: StatusCode = %d, want %d", profile, result.StatusCode, http.StatusOK)
+		}
+		if result.Profile != profile {
+			t.Errorf("Profile %v: Profile = %v, want %v", profile, result.Profile, profile)
+		}
+	}
+}
+
+func TestRateLimiter(t *testing.T) {
+	rl := NewRateLimiter(10) // 10 req/s
+	ctx := context.Background()
+
+	// Test that Wait doesn't error and allows requests through
+	for i := 0; i < 5; i++ {
+		if err := rl.Wait(ctx); err != nil {
+			t.Fatalf("Wait failed: %v", err)
+		}
+	}
+
+	// Test that rate limiter can be created with different rates
+	rl2 := NewRateLimiter(100)
+	for i := 0; i < 3; i++ {
+		if err := rl2.Wait(ctx); err != nil {
+			t.Fatalf("Wait failed: %v", err)
+		}
+	}
+
+	// Test zero rate (unlimited) - should not wait
+	rl3 := NewRateLimiter(0)
+	for i := 0; i < 3; i++ {
+		if err := rl3.Wait(ctx); err != nil {
+			t.Fatalf("Wait failed with zero rate: %v", err)
+		}
+	}
+}

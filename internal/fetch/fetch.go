@@ -1,0 +1,492 @@
+package fetch
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/publicsuffix"
+)
+
+// ErrMaxBodyExceeded is returned when response body exceeds the limit.
+var ErrMaxBodyExceeded = errors.New("max body size exceeded")
+
+// ErrNonTextContent is returned when response is not text-based.
+var ErrNonTextContent = errors.New("non-text content type")
+
+// ErrTooManyRedirects is returned when redirect limit is exceeded.
+var ErrTooManyRedirects = errors.New("too many redirects")
+
+// ErrBlockedIP is returned when the resolved IP is in a blocked range.
+var ErrBlockedIP = errors.New("blocked IP address")
+
+// Profile represents a fetch profile with custom headers.
+type Profile string
+
+const (
+	// ProfileBrowser simulates a regular desktop browser.
+	ProfileBrowser Profile = "browser"
+	// ProfileGooglebot simulates Google's crawler.
+	ProfileGooglebot Profile = "googlebot"
+	// ProfileMobileGoogle simulates mobile Google crawler.
+	ProfileMobileGoogle Profile = "mobile-google"
+)
+
+// profileHeaders returns the HTTP headers for each profile.
+func profileHeaders(profile Profile) http.Header {
+	switch profile {
+	case ProfileBrowser:
+		return http.Header{
+			"User-Agent":                {"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
+			"Accept":                    {"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"},
+			"Accept-Language":           {"en-US,en;q=0.9"},
+			"Accept-Encoding":           {"gzip, deflate, br"},
+			"Connection":                {"keep-alive"},
+			"Upgrade-Insecure-Requests": {"1"},
+			"Sec-Fetch-Dest":            {"document"},
+			"Sec-Fetch-Mode":            {"navigate"},
+			"Sec-Fetch-Site":            {"none"},
+			"Sec-Fetch-User":            {"?1"},
+			"Cache-Control":             {"max-age=0"},
+		}
+	case ProfileGooglebot:
+		return http.Header{
+			"User-Agent":      {"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"},
+			"Accept":          {"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+			"Accept-Language": {"en-US,en;q=0.5"},
+			"Accept-Encoding": {"gzip, deflate"},
+			"Connection":      {"keep-alive"},
+		}
+	case ProfileMobileGoogle:
+		return http.Header{
+			"User-Agent":      {"Mozilla/5.0 (Linux; Android 10; Pixel 3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"},
+			"Accept":          {"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+			"Accept-Language": {"en-US,en;q=0.5"},
+			"Accept-Encoding": {"gzip, deflate"},
+			"Connection":      {"keep-alive"},
+		}
+	default:
+		return profileHeaders(ProfileBrowser)
+	}
+}
+
+// Fetcher handles HTTP fetching with SSRF protection, rate limiting, and profiles.
+type Fetcher struct {
+	client         *http.Client
+	transport      *http.Transport
+	maxBody        int64
+	maxRedirects   int
+	timeout        time.Duration
+	hostTimeout    time.Duration
+	rateLimiter    *RateLimiter
+	profiles       []Profile
+	allowPrivate   bool
+	blockIPs       map[string]bool
+	verifyTLS      bool
+	noHTTPFallback bool
+	mu             sync.Mutex
+}
+
+// FetcherConfig holds configuration for creating a Fetcher.
+type FetcherConfig struct {
+	MaxBody        int64
+	MaxRedirects   int
+	Timeout        time.Duration
+	HostTimeout    time.Duration
+	RateLimit      float64 // requests per second, 0 = unlimited
+	Profiles       []Profile
+	AllowPrivate   bool
+	BlockIPs       []string
+	VerifyTLS      bool
+	NoHTTPFallback bool
+}
+
+// DefaultFetcherConfig returns a default configuration.
+func DefaultFetcherConfig() FetcherConfig {
+	return FetcherConfig{
+		MaxBody:        2 * 1024 * 1024, // 2 MB
+		MaxRedirects:   5,
+		Timeout:        15 * time.Second,
+		HostTimeout:    60 * time.Second,
+		RateLimit:      0,
+		Profiles:       []Profile{ProfileBrowser, ProfileGooglebot},
+		AllowPrivate:   false,
+		BlockIPs:       nil,
+		VerifyTLS:      false,
+		NoHTTPFallback: false,
+	}
+}
+
+// NewFetcher creates a new Fetcher with the given configuration.
+func NewFetcher(config FetcherConfig) *Fetcher {
+	blockIPs := make(map[string]bool)
+	for _, ip := range config.BlockIPs {
+		blockIPs[ip] = true
+	}
+
+	jar, _ := cookiejar.New(&cookiejar.Options{
+		PublicSuffixList: publicsuffix.List,
+	})
+
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	client := &http.Client{
+		Transport: transport,
+		Jar:       jar,
+		Timeout:   config.HostTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= config.MaxRedirects {
+				return ErrTooManyRedirects
+			}
+			return nil
+		},
+	}
+
+	f := &Fetcher{
+		client:         client,
+		transport:      transport,
+		maxBody:        config.MaxBody,
+		maxRedirects:   config.MaxRedirects,
+		timeout:        config.Timeout,
+		hostTimeout:    config.HostTimeout,
+		profiles:       config.Profiles,
+		allowPrivate:   config.AllowPrivate,
+		blockIPs:       blockIPs,
+		verifyTLS:      config.VerifyTLS,
+		noHTTPFallback: config.NoHTTPFallback,
+	}
+
+	if config.RateLimit > 0 {
+		f.rateLimiter = NewRateLimiter(config.RateLimit)
+	}
+
+	// Set up SSRF-protected dialer
+	f.transport.DialContext = f.ssrfGuardedDialer(config.AllowPrivate, blockIPs)
+
+	if !config.VerifyTLS {
+		f.transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+
+	return f
+}
+
+// ssrfGuardedDialer returns a dial function that blocks private/reserved IPs.
+func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+
+		// Resolve the host to IPs
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, ip := range ips {
+			if f.isBlockedIP(ip, allowPrivate, blockIPs) {
+				return nil, ErrBlockedIP
+			}
+		}
+
+		// All IPs are allowed, proceed with dial
+		dialer := &net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+}
+
+// isBlockedIP checks if an IP address is in a blocked range.
+func (f *Fetcher) isBlockedIP(ip net.IP, allowPrivate bool, blockIPs map[string]bool) bool {
+	// Check explicit block list
+	if blockIPs[ip.String()] {
+		return true
+	}
+
+	if allowPrivate {
+		return false
+	}
+
+	// Block loopback
+	if ip.IsLoopback() {
+		return true
+	}
+
+	// Block link-local (169.254.0.0/16, fe80::/10)
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+
+	// Block private ranges (RFC 1918)
+	// 10.0.0.0/8
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 10 {
+			return true
+		}
+		// 172.16.0.0/12
+		if ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31 {
+			return true
+		}
+		// 192.168.0.0/16
+		if ip4[0] == 192 && ip4[1] == 168 {
+			return true
+		}
+		// CGNAT (100.64.0.0/10)
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+		// Multicast (224.0.0.0/4)
+		if ip4[0] >= 224 {
+			return true
+		}
+		// Reserved (240.0.0.0/4)
+		if ip4[0] >= 240 {
+			return true
+		}
+		// Broadcast
+		if ip4[0] == 255 && ip4[1] == 255 && ip4[2] == 255 && ip4[3] == 255 {
+			return true
+		}
+		// 0.0.0.0/8
+		if ip4[0] == 0 {
+			return true
+		}
+	} else {
+		// IPv6 private ranges
+		// Unique local addresses (fc00::/7)
+		if len(ip) == 16 && (ip[0]&0xfe) == 0xfc {
+			return true
+		}
+		// Link-local (fe80::/10)
+		if len(ip) == 16 && ip[0] == 0xfe && (ip[1]&0xc0) == 0x80 {
+			return true
+		}
+		// Loopback (::1/128)
+		if ip.IsLoopback() {
+			return true
+		}
+		// Unspecified (::/128)
+		if ip.IsUnspecified() {
+			return true
+		}
+	}
+
+	return false
+}
+
+// FetchResult contains the result of a fetch operation.
+type FetchResult struct {
+	URL         string
+	StatusCode  int
+	Body        string
+	ContentType string
+	Headers     http.Header
+	Profile     Profile
+	Redirected  bool
+	FinalURL    string
+	Error       error
+}
+
+// Fetch performs a single fetch with the given profile.
+func (f *Fetcher) Fetch(ctx context.Context, targetURL string, profile Profile) (*FetchResult, error) {
+	if f.rateLimiter != nil {
+		f.rateLimiter.Wait(ctx)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	// Apply profile headers
+	for k, v := range profileHeaders(profile) {
+		req.Header[k] = v
+	}
+
+	// Don't send cookies (per PRD)
+	req.Header.Del("Cookie")
+
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return &FetchResult{
+			URL:     targetURL,
+			Profile: profile,
+			Error:   err,
+		}, err
+	}
+	defer resp.Body.Close()
+
+	// Check content type
+	contentType := resp.Header.Get("Content-Type")
+	if !isTextContentType(contentType) {
+		return &FetchResult{
+			URL:         targetURL,
+			StatusCode:  resp.StatusCode,
+			ContentType: contentType,
+			Profile:     profile,
+			Error:       ErrNonTextContent,
+		}, ErrNonTextContent
+	}
+
+	// Read body with size limit
+	limitedReader := io.LimitReader(resp.Body, f.maxBody+1)
+	bodyBytes, err := io.ReadAll(limitedReader)
+	if err != nil {
+		return &FetchResult{
+			URL:         targetURL,
+			StatusCode:  resp.StatusCode,
+			ContentType: contentType,
+			Profile:     profile,
+			Error:       err,
+		}, err
+	}
+
+	if int64(len(bodyBytes)) > f.maxBody {
+		return &FetchResult{
+			URL:         targetURL,
+			StatusCode:  resp.StatusCode,
+			ContentType: contentType,
+			Profile:     profile,
+			Error:       ErrMaxBodyExceeded,
+		}, ErrMaxBodyExceeded
+	}
+
+	body := string(bodyBytes)
+
+	result := &FetchResult{
+		URL:         targetURL,
+		StatusCode:  resp.StatusCode,
+		Body:        body,
+		ContentType: contentType,
+		Headers:     resp.Header.Clone(),
+		Profile:     profile,
+		Redirected:  len(resp.Request.URL.String()) > len(targetURL) || resp.Request.URL.String() != targetURL,
+		FinalURL:    resp.Request.URL.String(),
+		Error:       nil,
+	}
+
+	return result, nil
+}
+
+// FetchAll fetches a URL with all configured profiles.
+func (f *Fetcher) FetchAll(ctx context.Context, targetURL string) (map[Profile]*FetchResult, error) {
+	results := make(map[Profile]*FetchResult)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+
+	for _, profile := range f.profiles {
+		wg.Add(1)
+		go func(p Profile) {
+			defer wg.Done()
+			result, err := f.Fetch(ctx, targetURL, p)
+			mu.Lock()
+			results[p] = result
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
+		}(profile)
+	}
+
+	wg.Wait()
+	return results, firstErr
+}
+
+// isTextContentType checks if the content type is text-based.
+func isTextContentType(contentType string) bool {
+	contentType = strings.ToLower(strings.TrimSpace(contentType))
+	// Extract media type (before ;)
+	if idx := strings.Index(contentType, ";"); idx != -1 {
+		contentType = contentType[:idx]
+	}
+	contentType = strings.TrimSpace(contentType)
+
+	textTypes := []string{
+		"text/",
+		"application/xhtml+xml",
+		"application/xml",
+		"application/json",
+		"application/javascript",
+		"application/ecmascript",
+		"application/x-javascript",
+	}
+
+	for _, t := range textTypes {
+		if strings.HasPrefix(contentType, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// RateLimiter implements a simple token bucket rate limiter.
+type RateLimiter struct {
+	rate   float64
+	tokens float64
+	last   time.Time
+	mu     sync.Mutex
+}
+
+// NewRateLimiter creates a new rate limiter.
+func NewRateLimiter(rate float64) *RateLimiter {
+	return &RateLimiter{
+		rate:   rate,
+		tokens: 1, // start with 1 token to allow first request immediately
+		last:   time.Now(),
+	}
+}
+
+// Wait blocks until a token is available.
+func (rl *RateLimiter) Wait(ctx context.Context) error {
+	// Rate 0 means unlimited - no rate limiting
+	if rl.rate <= 0 {
+		return nil
+	}
+
+	for {
+		rl.mu.Lock()
+		now := time.Now()
+		elapsed := now.Sub(rl.last).Seconds()
+		rl.tokens += elapsed * rl.rate
+		if rl.tokens > rl.rate {
+			rl.tokens = rl.rate
+		}
+		rl.last = now
+
+		if rl.tokens >= 1 {
+			rl.tokens--
+			rl.mu.Unlock()
+			return nil
+		}
+		rl.mu.Unlock()
+
+		// Wait a bit before retrying
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
