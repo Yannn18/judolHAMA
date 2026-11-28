@@ -1,0 +1,5 @@
+{
+  "blocked": ["custom block pattern", "another block"],
+  "challenge": ["custom challenge"],
+  "parked": ["custom parked"]
+}

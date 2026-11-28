@@ -1,0 +1,91 @@
+# Build artifacts
+bin/
+*.exe
+*.test
+
+# Go
+go.sum
+vendor/
+
+# Rules (fetched at runtime via fetch-rules.sh)
+/rules/
+!/rules/combined/.gitkeep
+
+# Output and evidence
+results.jsonl
+*.jsonl
+evidence/
+*.body
+
+# Input data (user-provided)
+domains.txt
+*.txt
+!testdata/*.txt
+
+# IDE/Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Environment and credentials
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.kubeconfig
+*.aws/credentials
+*.gcp/credentials
+
+# Test data (generated)
+testdata/*.html
+!testdata/benign.html
+!testdata/blocked.html
+!testdata/challenge.html
+!testdata/gambling.html
+!testdata/parked.html
+!testdata/empty.html
+!testdata/needs_render.html
+
+# Coverage and profiling
+coverage.out
+profile.out
+*.prof
+
+# Logs
+*.log
+logs/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# Old YARA-X scripts (no longer used)
+scripts/install-yarax.sh
+
+# OS
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Claude skills (local only)
+.claude/skills/
+
+# Project-specific reports
+rule-metadata-report.md
+*.md
+!README.md
+PRD.md
+!CHANGELOG.md
+!LICENSE
+!CONTRIBUTING.md
+!SECURITY.md

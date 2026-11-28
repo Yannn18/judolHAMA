@@ -1,0 +1,59 @@
+.PHONY: build test build-noyara clean fmt vet lint check-rules fetch-rules deps check-deps
+
+# Default target
+all: build
+
+# Build with classic YARA (requires cgo and libyara-dev >= 4.3)
+build:
+	go build -o bin/judolHAMA ./cmd/judolHAMA
+
+# Build without YARA (noyara build tag) - for testing without cgo
+build-noyara:
+	go build -tags noyara -o bin/judolHAMA-noyara ./cmd/judolHAMA
+
+# Run tests without YARA
+test:
+	go test -tags noyara -v ./...
+
+# Run tests with race detector
+test-race:
+	go test -tags noyara -race ./...
+
+# Format code
+fmt:
+	gofmt -w .
+
+# Vet code
+vet:
+	go vet ./...
+
+# Lint (fmt + vet)
+lint: fmt vet
+
+# Clean build artifacts
+clean:
+	rm -rf bin/
+
+# Check rules compilation (requires classic YARA)
+check-rules: build
+	./bin/judolHAMA --check-rules -r rules/
+
+# Fetch YARA rules from upstream
+fetch-rules:
+	./scripts/fetch-rules.sh
+
+# Development workflow: fmt, vet, test, build-noyara
+dev: lint test build-noyara
+
+# Check if classic YARA dependencies are available
+check-deps:
+	@echo "Checking libyara..."
+	@pkg-config --modversion yara || (echo "libyara not found. Run 'make deps' to install." && exit 1)
+	@echo "libyara found: OK"
+
+# Install libyara-dev (system package - requires YARA 4.3+)
+deps:
+	@echo "Installing libyara-dev from system package..."
+	@sudo apt update && sudo apt install -y libyara-dev
+	@echo "Verifying installation..."
+	@pkg-config --modversion yara
