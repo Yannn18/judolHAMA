@@ -1,0 +1,318 @@
+package scan
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"judolHAMA/internal/engine"
+	"judolHAMA/internal/fetch"
+	"judolHAMA/internal/input"
+	"judolHAMA/internal/output"
+	"judolHAMA/internal/page"
+	"judolHAMA/internal/rules"
+	"judolHAMA/internal/verdict"
+)
+
+// ScanConfig holds configuration for the scanner.
+type ScanConfig struct {
+	Concurrency    int
+	HostTimeout    time.Duration
+	YARATimeout    time.Duration
+	MaxBody        int64
+	MaxRedirects   int
+	RateLimit      float64
+	Profiles       []fetch.Profile
+	AllowPrivate   bool
+	BlockIPs       []string
+	VerifyTLS      bool
+	NoHTTPFallback bool
+	Markers        *page.MarkerSet
+	MinScore       int
+	ConfirmScore   int
+	ScoreKey       string
+	DefaultScore   int
+	JSMux          int // max same-host script files to fetch and scan per page
+	EvidenceDir    string
+	Limit          int
+	Quiet          bool
+	Progress       func(scanned, total int)
+	ResultHandler  func(*Result) error
+}
+
+// Result represents the scan result for a single host.
+type Result struct {
+	Host     string
+	Verdict  *verdict.Verdict
+	FetchURL string
+	Error    error
+}
+
+// ScanHost scans a single host with all configured profiles.
+func ScanHost(ctx context.Context, host string, fetcher *fetch.Fetcher, eng engine.Engine, ruleSet *rules.RuleSet, markers *page.MarkerSet, config ScanConfig) *Result {
+	// Try HTTPS first
+	targetURL := "https://" + host
+
+	fetchResults, _ := fetcher.FetchAll(ctx, targetURL)
+
+	// Check if all profiles failed with non-2xx or error, try HTTP fallback
+	allFailed := true
+	for _, res := range fetchResults {
+		if res != nil && res.Error == nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+			allFailed = false
+			break
+		}
+	}
+
+	if allFailed && !config.NoHTTPFallback {
+		// Try HTTP fallback
+		httpURL := "http://" + host
+		fetchResults, _ = fetcher.FetchAll(ctx, httpURL)
+		targetURL = httpURL
+	}
+
+	// Analyze page content from browser profile (default)
+	var pageKind string
+	var scriptURLs []string
+	browserResult := fetchResults[fetch.ProfileBrowser]
+	if browserResult != nil && browserResult.Error == nil && browserResult.Body != "" {
+		analysis := page.Analyze([]byte(browserResult.Body), browserResult.ContentType, targetURL, markers)
+		pageKind = string(analysis.Kind)
+		scriptURLs = analysis.ScriptURLs
+	} else if browserResult != nil && browserResult.Error == fetch.ErrNonTextContent {
+		pageKind = "non_text"
+	} else if browserResult != nil && browserResult.Error == nil && browserResult.Body == "" {
+		pageKind = "empty"
+	} else {
+		// Default to clean if we couldn't analyze
+		pageKind = "clean"
+	}
+
+	// Scan with YARA for each profile
+	matches := make(map[string][]engine.Match)
+
+	for profile, fetchResult := range fetchResults {
+		if fetchResult == nil || fetchResult.Error != nil || fetchResult.Body == "" {
+			continue
+		}
+
+		// Scan HTML body
+		bodyMatches, err := eng.Scan([]byte(fetchResult.Body))
+		if err != nil {
+			// Continue with other profiles
+			continue
+		}
+		for _, m := range bodyMatches {
+			m.Source = "html"
+			matches[string(profile)] = append(matches[string(profile)], m)
+		}
+
+		// Scan same-host script files if configured
+		if config.JSMux > 0 && len(scriptURLs) > 0 {
+			for i, scriptURL := range scriptURLs {
+				if i >= config.JSMux {
+					break
+				}
+				scriptResult, err := fetcher.Fetch(ctx, scriptURL, profile)
+				if err != nil || scriptResult == nil || scriptResult.Error != nil || scriptResult.Body == "" {
+					continue
+				}
+				jsMatches, err := eng.Scan([]byte(scriptResult.Body))
+				if err != nil {
+					continue
+				}
+				for _, m := range jsMatches {
+					m.Source = "js:" + scriptURL
+					matches[string(profile)] = append(matches[string(profile)], m)
+				}
+			}
+		}
+	}
+
+	// Determine verdict
+	verdictConfig := verdict.VerdictConfig{
+		MinScore:     config.MinScore,
+		ConfirmScore: config.ConfirmScore,
+	}
+
+	// Get the fetch URL that succeeded (first one)
+	finalFetchURL := targetURL
+	for _, res := range fetchResults {
+		if res != nil && res.Error == nil {
+			finalFetchURL = res.FinalURL
+			break
+		}
+	}
+
+	// Convert fetchResults from map[fetch.Profile]*fetch.FetchResult to map[string]*fetch.FetchResult
+	fetchResultsStr := make(map[string]*fetch.FetchResult)
+	for profile, result := range fetchResults {
+		fetchResultsStr[string(profile)] = result
+	}
+
+	v := verdict.DetermineVerdict(host, fetchResultsStr, matches, pageKind, verdictConfig)
+	v.FetchURL = finalFetchURL
+
+	// Save evidence if configured
+	if config.EvidenceDir != "" && (v.State == verdict.StateConfirmed || v.State == verdict.StateSuspected) {
+		evidencePath := output.SaveEvidence(config.EvidenceDir, host, browserResult)
+		if evidencePath != "" {
+			v.Evidence = evidencePath
+		}
+	}
+
+	return &Result{
+		Host:     host,
+		Verdict:  v,
+		FetchURL: finalFetchURL,
+		Error:    nil,
+	}
+}
+
+// Run runs the scanner with the given configuration.
+func Run(ctx context.Context, entries []input.InputEntry, fetcher *fetch.Fetcher, eng engine.Engine, ruleSet *rules.RuleSet, config ScanConfig) error {
+	if len(entries) == 0 {
+		return nil
+	}
+
+	// Apply limit
+	if config.Limit > 0 && len(entries) > config.Limit {
+		entries = entries[:config.Limit]
+	}
+
+	// Create worker pool
+	sem := make(chan struct{}, config.Concurrency)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+
+	scanned := 0
+	total := len(entries)
+	var scannedMu sync.Mutex
+
+	for _, entry := range entries {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case sem <- struct{}{}:
+		}
+
+		wg.Add(1)
+		go func(entry input.InputEntry) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			// Create per-host context with timeout
+			hostCtx, cancel := context.WithTimeout(ctx, config.HostTimeout)
+			defer cancel()
+
+			result := ScanHost(hostCtx, entry.Host, fetcher, eng, ruleSet, config.Markers, config)
+
+			// Handle result
+			if config.ResultHandler != nil {
+				if err := config.ResultHandler(result); err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					return
+				}
+			}
+
+			scannedMu.Lock()
+			scanned++
+			if config.Progress != nil {
+				config.Progress(scanned, total)
+			}
+			scannedMu.Unlock()
+		}(entry)
+	}
+
+	wg.Wait()
+	close(errCh)
+
+	select {
+	case err := <-errCh:
+		return err
+	default:
+		return nil
+	}
+}
+
+// NewFetcherFromConfig creates a fetcher from scan config.
+func NewFetcherFromConfig(config ScanConfig) *fetch.Fetcher {
+	fetchConfig := fetch.FetcherConfig{
+		MaxBody:        config.MaxBody,
+		MaxRedirects:   config.MaxRedirects,
+		Timeout:        15 * time.Second, // per-request timeout
+		HostTimeout:    config.HostTimeout,
+		RateLimit:      config.RateLimit,
+		Profiles:       config.Profiles,
+		AllowPrivate:   config.AllowPrivate,
+		BlockIPs:       config.BlockIPs,
+		VerifyTLS:      config.VerifyTLS,
+		NoHTTPFallback: config.NoHTTPFallback,
+	}
+	return fetch.NewFetcher(fetchConfig)
+}
+
+// ParseProfiles parses comma-separated profile strings.
+func ParseProfiles(s string) ([]fetch.Profile, error) {
+	if s == "" {
+		return []fetch.Profile{fetch.ProfileBrowser, fetch.ProfileGooglebot}, nil
+	}
+	parts := splitAndTrim(s)
+	profiles := make([]fetch.Profile, 0, len(parts))
+	for _, p := range parts {
+		switch p {
+		case "browser":
+			profiles = append(profiles, fetch.ProfileBrowser)
+		case "googlebot":
+			profiles = append(profiles, fetch.ProfileGooglebot)
+		case "mobile-google":
+			profiles = append(profiles, fetch.ProfileMobileGoogle)
+		default:
+			return nil, fmt.Errorf("unknown profile: %s", p)
+		}
+	}
+	if len(profiles) == 0 {
+		return []fetch.Profile{fetch.ProfileBrowser, fetch.ProfileGooglebot}, nil
+	}
+	return profiles, nil
+}
+
+func splitAndTrim(s string) []string {
+	parts := make([]string, 0)
+	for _, p := range splitComma(s) {
+		p = trimSpace(p)
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return parts
+}
+
+func splitComma(s string) []string {
+	result := make([]string, 0)
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ',' {
+			result = append(result, s[start:i])
+			start = i + 1
+		}
+	}
+	result = append(result, s[start:])
+	return result
+}
+
+func trimSpace(s string) string {
+	start := 0
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r') {
+		start++
+	}
+	end := len(s)
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r') {
+		end--
+	}
+	return s[start:end]
+}
