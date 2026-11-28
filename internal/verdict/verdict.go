@@ -64,8 +64,9 @@ func (v VerdictState) IsError() bool {
 
 // VerdictConfig holds configuration for verdict determination.
 type VerdictConfig struct {
-	MinScore     int // minimum score for suspected (default: 60)
-	ConfirmScore int // minimum score for confirmed (default: 80)
+	MinScore       int  // minimum score for suspected (default: 60)
+	ConfirmScore   int  // minimum score for confirmed (default: 80)
+	DisableCloaking bool // if true, skip cloaking detection (for testing)
 }
 
 // DefaultVerdictConfig returns the default verdict configuration.
@@ -98,6 +99,7 @@ type Verdict struct {
 	Profile   string // profile that produced the verdict
 	Error     string // error message if any
 	Timestamp string // RFC3339 timestamp
+	Cloaking  bool   // true if cloaking was detected (one profile matches, another doesn't)
 }
 
 // DetermineVerdict determines the verdict for a host based on fetch results and rule matches.
@@ -108,7 +110,12 @@ type Verdict struct {
 // 4. If blocked/challenge/parked/needs_render page -> those states
 // 5. If technical family rule matches with score >= confirmScore -> confirmed
 // 6. If technical family rule matches with score >= minScore -> suspected
-// 7. Otherwise -> clean
+// 7. If keyword family matches with score >= confirmScore -> confirmed
+// 8. If keyword family matches with score >= minScore -> suspected (keyword-only)
+// 9. If technical + keyword combination -> confirmed
+// 10. If >=3 distinct keyword rules -> confirmed
+// 11. If cloaking detected (one profile matches, another doesn't) -> promote suspected to confirmed
+// 12. Otherwise -> clean
 func DetermineVerdict(
 	host string,
 	fetchResults map[string]*fetch.FetchResult,
@@ -217,38 +224,126 @@ func DetermineVerdict(
 		return v
 	}
 
-	// Check technical family rule matches
-	// Find highest scoring technical family match
-	maxTechnicalScore := 0
-	hasTechnicalMatch := false
+	// Separate matches by family
+	var technicalMatches []MatchInfo
+	var keywordMatches []MatchInfo
+	keywordRuleNames := make(map[string]bool)
 
 	for _, match := range allMatches {
 		family := rules.Family(match.Family)
 		if rules.IsTechnicalFamily(family) && rules.CanApplyRemotely(family) {
-			hasTechnicalMatch = true
-			if match.Score > maxTechnicalScore {
-				maxTechnicalScore = match.Score
-			}
+			technicalMatches = append(technicalMatches, match)
+		}
+		if family == rules.FamilyKeywords && rules.CanApplyRemotely(family) {
+			keywordMatches = append(keywordMatches, match)
+			keywordRuleNames[match.Rule] = true
 		}
 	}
 
+	// Find highest scoring technical match
+	maxTechnicalScore := 0
+	for _, m := range technicalMatches {
+		if m.Score > maxTechnicalScore {
+			maxTechnicalScore = m.Score
+		}
+	}
+
+	// Find highest scoring keyword match
+	maxKeywordScore := 0
+	for _, m := range keywordMatches {
+		if m.Score > maxKeywordScore {
+			maxKeywordScore = m.Score
+		}
+	}
+
+	// Set v.Score to highest technical score (for backwards compatibility)
 	v.Score = maxTechnicalScore
 
-	if hasTechnicalMatch {
-		if maxTechnicalScore >= config.ConfirmScore {
-			v.State = StateConfirmed
-		} else if maxTechnicalScore >= config.MinScore {
-			v.State = StateSuspected
-		} else {
-			// Technical match but score below minScore -> clean
-			v.State = StateClean
-		}
-	} else {
-		// No technical family matches
-		v.State = StateClean
+	// Check for confirmed by technical family
+	if maxTechnicalScore >= config.ConfirmScore {
+		v.State = StateConfirmed
+		return v
 	}
 
+	// Check for suspected by technical family
+	if maxTechnicalScore >= config.MinScore {
+		v.State = StateSuspected
+		// Check for cloaking promotion
+		if !config.DisableCloaking && detectCloaking(fetchResults, matches) {
+			v.State = StateConfirmed
+			v.Cloaking = true
+		}
+		return v
+	}
+
+	// Check for confirmed by keyword family (score >= confirmScore)
+	if maxKeywordScore >= config.ConfirmScore {
+		v.State = StateConfirmed
+		return v
+	}
+
+	// Check for suspected by keyword family (score >= minScore but < confirmScore)
+	if maxKeywordScore >= config.MinScore {
+		v.State = StateSuspected
+		// Check for cloaking promotion
+		if !config.DisableCloaking && detectCloaking(fetchResults, matches) {
+			v.State = StateConfirmed
+			v.Cloaking = true
+		}
+		return v
+	}
+
+	// Check for technical + keyword combination -> confirmed
+	if len(technicalMatches) > 0 && len(keywordMatches) > 0 {
+		v.State = StateConfirmed
+		return v
+	}
+
+	// Check for >=3 distinct keyword rules -> confirmed
+	if len(keywordRuleNames) >= 3 {
+		v.State = StateConfirmed
+		return v
+	}
+
+	// No qualifying matches
+	v.State = StateClean
 	return v
+}
+
+// detectCloaking checks if there's a cloaking scenario:
+// one profile has matches while another profile (that fetched successfully) has no matches.
+func detectCloaking(fetchResults map[string]*fetch.FetchResult, matches map[string][]engine.Match) bool {
+	// Need at least 2 profiles to detect cloaking
+	if len(fetchResults) < 2 {
+		return false
+	}
+
+	// Find profiles that fetched successfully (no error, has body)
+	var successfulProfiles []string
+	for profile, result := range fetchResults {
+		if result != nil && result.Error == nil && result.Body != "" {
+			successfulProfiles = append(successfulProfiles, profile)
+		}
+	}
+
+	if len(successfulProfiles) < 2 {
+		return false
+	}
+
+	// Check if any successful profile has matches and another successful profile has no matches
+	hasMatchProfile := false
+	hasNoMatchProfile := false
+
+	for _, profile := range successfulProfiles {
+		profileMatches := matches[profile]
+		if len(profileMatches) > 0 {
+			hasMatchProfile = true
+		} else {
+			hasNoMatchProfile = true
+		}
+	}
+
+	return hasMatchProfile && hasNoMatchProfile
 }
 
 // isDNSErr checks if the error is a DNS-related error.

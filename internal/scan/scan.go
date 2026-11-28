@@ -17,28 +17,29 @@ import (
 
 // ScanConfig holds configuration for the scanner.
 type ScanConfig struct {
-	Concurrency    int
-	HostTimeout    time.Duration
-	YARATimeout    time.Duration
-	MaxBody        int64
-	MaxRedirects   int
-	RateLimit      float64
-	Profiles       []fetch.Profile
-	AllowPrivate   bool
-	BlockIPs       []string
-	VerifyTLS      bool
-	NoHTTPFallback bool
-	Markers        *page.MarkerSet
-	MinScore       int
-	ConfirmScore   int
-	ScoreKey       string
-	DefaultScore   int
-	JSMux          int // max same-host script files to fetch and scan per page
-	EvidenceDir    string
-	Limit          int
-	Quiet          bool
-	Progress       func(scanned, total int)
-	ResultHandler  func(*Result) error
+	Concurrency       int
+	HostTimeout       time.Duration
+	YARATimeout       time.Duration
+	MaxBody           int64
+	MaxRedirects      int
+	RateLimit         float64
+	Profiles          []fetch.Profile
+	AllowPrivate      bool
+	BlockIPs          []string
+	VerifyTLS         bool
+	NoHTTPFallback    bool
+	Markers           *page.MarkerSet
+	MinScore          int
+	ConfirmScore      int
+	ScoreKey          string
+	DefaultScore      int
+	JSMux             int // max same-host script files to fetch and scan per page
+	EvidenceDir       string
+	Limit             int
+	Quiet             bool
+	Progress          func(scanned, total int)
+	ResultHandler     func(*Result) error
+	DisableCloaking   bool // if true, skip cloaking detection (for testing)
 }
 
 // Result represents the scan result for a single host.
@@ -132,8 +133,9 @@ func ScanHost(ctx context.Context, host string, fetcher *fetch.Fetcher, eng engi
 
 	// Determine verdict
 	verdictConfig := verdict.VerdictConfig{
-		MinScore:     config.MinScore,
-		ConfirmScore: config.ConfirmScore,
+		MinScore:        config.MinScore,
+		ConfirmScore:    config.ConfirmScore,
+		DisableCloaking: config.DisableCloaking,
 	}
 
 	// Get the fetch URL that succeeded (first one)

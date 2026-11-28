@@ -106,7 +106,7 @@ func (w *JSONLWriter) Write(v *verdict.Verdict) error {
 		Score:             v.Score,
 		MaxScore:          v.MaxScore,
 		NeedsReview:       v.State == verdict.StateSuspected,
-		Cloaking:          false, // Would need additional logic to detect
+		Cloaking:          v.Cloaking,
 		RedirectedOffsite: false, // Would need additional logic
 		FinalHost:         v.Host,
 		Title:             "", // Would need to be passed from page analysis
@@ -239,8 +239,8 @@ func (w *CSVWriter) Write(v *verdict.Verdict) error {
 	scannedAt := escapeCSV(v.Timestamp)
 	evidence := escapeCSV(v.Evidence)
 
-	line := fmt.Sprintf("%s,%s,%d,%d,%s,%s,false,false,%s,%s,%s\n",
-		host, state, v.Score, v.MaxScore, url, finalHost, title, scannedAt, evidence)
+	line := fmt.Sprintf("%s,%s,%d,%d,%s,%s,false,%v,%s,%s,%s\n",
+		host, state, v.Score, v.MaxScore, url, finalHost, v.Cloaking, title, scannedAt, evidence)
 
 	_, err := w.file.WriteString(line)
 	return err

@@ -2,6 +2,7 @@
 bin/
 *.exe
 *.test
+judolHAMA
 
 # Go
 go.sum

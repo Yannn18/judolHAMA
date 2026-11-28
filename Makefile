@@ -13,11 +13,15 @@ build-noyara:
 
 # Run tests without YARA
 test:
-	go test -tags noyara -v ./...
+	go test -tags noyara -v -timeout 60s ./...
 
 # Run tests with race detector
 test-race:
-	go test -tags noyara -race ./...
+	go test -tags noyara -race -timeout 60s ./...
+
+# Run tests with race detector and multiple iterations (for flakiness detection)
+test-race-iter:
+	go test -tags noyara -race -timeout 60s -count=20 ./...
 
 # Format code
 fmt:
