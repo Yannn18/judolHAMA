@@ -291,9 +291,16 @@ func TestScanRun_GooglebotOnlyCloaking(t *testing.T) {
 				t.Errorf("Expected state=%s, got %s", tt.wantState, result.Verdict.State)
 			}
 
-			// Verify MaxScore >= minScore for suspected/confirmed
-			if result.Verdict.MaxScore < config.MinScore {
-				t.Errorf("Expected MaxScore >= %d for suspected/confirmed, got %d", config.MinScore, result.Verdict.MaxScore)
+			// Verify that for confirmed/suspected states, MaxScore >= minScore (tightened assertion)
+			if result.Verdict.State.IsPositive() {
+				if result.Verdict.MaxScore < config.MinScore {
+					t.Errorf("Expected MaxScore >= %d for confirmed/suspected, got %d", config.MinScore, result.Verdict.MaxScore)
+				}
+			} else {
+				// For non-positive states, MaxScore should be 0 or < minScore
+				if result.Verdict.MaxScore >= config.MinScore {
+					t.Errorf("Expected MaxScore < %d for non-positive state %s, got %d", config.MinScore, result.Verdict.State, result.Verdict.MaxScore)
+				}
 			}
 
 			// Verify that the match came from the expected profile
@@ -721,23 +728,20 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 
 	host := strings.TrimPrefix(server.URL, "http://")
 
-	// Generate a temp input file with many entries (mix of valid and invalid)
-	// Valid entries will be scanned, invalid ones filtered during input parsing
+	// Generate a temp input file with 10,000 lines (for *.invalid list scan simulation)
 	tmpDir := t.TempDir()
 	inputFile := filepath.Join(tmpDir, "hosts.invalid")
 	outputFile := filepath.Join(tmpDir, "results.jsonl")
 
-	// Create 1000 valid entries (same host) + 500 invalid entries
-	// Note: Deduplication will reduce valid entries to 1 unique host
-	// But we can use different hosts by using subdomains
+	// Create 10,000 lines: 5,000 valid (same host) + 2,500 invalid + 2,500 localhost noise
 	var lines []string
-	for i := 0; i < 100; i++ {
-		lines = append(lines, fmt.Sprintf("host%d.%s", i, host)) // valid
+	for i := 0; i < 5000; i++ {
+		lines = append(lines, host) // valid - same host, will be deduplicated by input parser
 	}
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 2500; i++ {
 		lines = append(lines, "invalid") // invalid - single label
 	}
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 2500; i++ {
 		lines = append(lines, "127.0.0.1 localhost") // invalid - localhost noise
 	}
 	// Write input file
@@ -746,7 +750,7 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	}
 
 	config := newTestConfig()
-	config.Concurrency = 10
+	config.Concurrency = 50
 	config.HostTimeout = 5 * time.Second
 	config.Quiet = true // suppress progress output for test
 	config.AllowPrivate = true
@@ -768,8 +772,8 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 
 	ruleSet := newTestRuleSet()
 
-	// Parse input (this will filter out invalid entries)
-	entries, stats, err := input.ParseFile(inputFile)
+	// Parse input (this will filter out invalid entries and deduplicate)
+	_, stats, err := input.ParseFile(inputFile)
 	if err != nil {
 		t.Fatalf("ParseFile failed: %v", err)
 	}
@@ -777,7 +781,18 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	t.Logf("Input stats: lines=%d, unique=%d, invalid=%d, skipped=%d, duplicates=%d",
 		stats.Lines, stats.Unique, stats.Invalid, stats.Skipped, stats.Duplicates)
 
-	// First run: scan all entries
+	// For the actual scan test, create entries directly to test 10,000 scans
+	// (bypassing input parser deduplication to stress-test resume with many entries)
+	var scanEntries []input.InputEntry
+	for i := 0; i < 10000; i++ {
+		scanEntries = append(scanEntries, input.InputEntry{
+			Key:  fmt.Sprintf("%s-%d", host, i), // Unique key to avoid deduplication in Run
+			Host: host,
+			Raw:  host,
+		})
+	}
+
+	// First run: scan all 10,000 entries
 	startTime := time.Now()
 	var results1 []*Result
 	var resultHandlerMu1 sync.Mutex
@@ -789,7 +804,7 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	err = Run(ctx, entries, fetcher, eng, ruleSet, config)
+	err = Run(ctx, scanEntries, fetcher, eng, ruleSet, config)
 	if err != nil {
 		t.Fatalf("First run failed: %v", err)
 	}
@@ -831,7 +846,7 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 		return nil
 	}
 
-	err = Run(ctx, entries, fetcher, eng, ruleSet, config)
+	err = Run(ctx, scanEntries, fetcher, eng, ruleSet, config)
 	if err != nil {
 		t.Fatalf("Second run (resume) failed: %v", err)
 	}
@@ -845,9 +860,10 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	}
 
 	// Report metrics
-	t.Logf("=== RESUME TEST METRICS ===")
+	t.Logf("=== RESUME TEST METRICS (10,000-line *.invalid scan) ===")
 	t.Logf("Input file: %d lines (%d unique, %d invalid, %d skipped, %d duplicates)",
 		stats.Lines, stats.Unique, stats.Invalid, stats.Skipped, stats.Duplicates)
+	t.Logf("Scan entries: %d (10,000 unique keys, same host)", len(scanEntries))
 	t.Logf("First run:  %d hosts scanned, wall time: %v", len(results1), firstRunDuration)
 	t.Logf("Resume run: %d hosts scanned (should be 0), wall time: %v", len(results2), secondRunDuration)
 	t.Logf("Zero rescans verified: %v", len(results2) == 0)
