@@ -1,6 +1,3 @@
-//go:build noyara
-// +build noyara
-
 package scan
 
 import (
@@ -112,8 +109,8 @@ func newFakeEngineWithGamblingMatch() *engine.FakeEngine {
 			Score:      70,
 			Patterns:   []engine.Pattern{{Identifier: "$slot1"}},
 		},
-		Score:   70,
-		Source:  "html",
+		Score:  70,
+		Source: "html",
 		Strings: []engine.MatchString{
 			{Identifier: "$slot1", Offset: 100, Length: 10, Snippet: "slot gacor"},
 		},
@@ -136,8 +133,8 @@ func newFakeEngineWithCloakingMatch() *engine.FakeEngine {
 			Score:      70,
 			Patterns:   []engine.Pattern{{Identifier: "$slot1"}},
 		},
-		Score:   70,
-		Source:  "html",
+		Score:  70,
+		Source: "html",
 		Strings: []engine.MatchString{
 			{Identifier: "$slot1", Offset: 100, Length: 10, Snippet: "slot gacor"},
 		},
@@ -164,8 +161,8 @@ func newFakeEngineWithBothProfilesMatch() *engine.FakeEngine {
 			Score:      70,
 			Patterns:   []engine.Pattern{{Identifier: "$slot1"}},
 		},
-		Score:   70,
-		Source:  "html",
+		Score:  70,
+		Source: "html",
 		Strings: []engine.MatchString{
 			{Identifier: "$slot1", Offset: 100, Length: 10, Snippet: "slot gacor"},
 		},
@@ -183,43 +180,30 @@ func newFakeEngineWithBothProfilesMatch() *engine.FakeEngine {
 // only to Googlebot UA results in confirmed state with cloaking detected.
 // The fake engine returns a rule scoring 70 (>= minScore 60) only for Googlebot profile.
 // With cloaking detection enabled, this promotes suspected -> confirmed.
-// With cloaking detection disabled, this should remain suspected.
 func TestScanRun_GooglebotOnlyCloaking(t *testing.T) {
 	tests := []struct {
-		name            string
-		serverHTML      string // if empty, use cloaking server (different content per UA)
-		engine          *engine.FakeEngine
-		wantState       verdict.VerdictState
-		wantCloaking    bool // whether cloaking promotion should happen
-		wantProfile     string
-		disableCloaking bool
+		name         string
+		serverHTML   string // if empty, use cloaking server (different content per UA)
+		engine       *engine.FakeEngine
+		wantState    verdict.VerdictState
+		wantCloaking bool // whether cloaking promotion should happen
+		wantProfile  string
 	}{
 		{
-			name:            "cloaking_enabled_promotes_to_confirmed",
-			serverHTML:      "", // use cloaking server (Googlebot gets gambling, browser gets benign)
-			engine:          newFakeEngineWithCloakingMatch(),
-			wantState:       verdict.StateConfirmed,
-			wantCloaking:    true,
-			wantProfile:     string(fetch.ProfileGooglebot),
-			disableCloaking: false,
+			name:         "cloaking_enabled_promotes_to_confirmed",
+			serverHTML:   "", // use cloaking server (Googlebot gets gambling, browser gets benign)
+			engine:       newFakeEngineWithCloakingMatch(),
+			wantState:    verdict.StateConfirmed,
+			wantCloaking: true,
+			wantProfile:  string(fetch.ProfileGooglebot),
 		},
 		{
-			name:            "both_profiles_match_no_cloaking_suspected",
-			serverHTML:      gamblingHTML, // both profiles get gambling content
-			engine:          newFakeEngineWithBothProfilesMatch(),
-			wantState:       verdict.StateSuspected,
-			wantCloaking:    false,
-			wantProfile:     string(fetch.ProfileBrowser), // first profile with match
-			disableCloaking: false,
-		},
-		{
-			name:            "cloaking_disabled_stays_suspected",
-			serverHTML:      "", // use cloaking server
-			engine:          newFakeEngineWithCloakingMatch(),
-			wantState:       verdict.StateSuspected, // Should stay suspected when cloaking disabled
-			wantCloaking:    false,
-			wantProfile:     string(fetch.ProfileGooglebot),
-			disableCloaking: true,
+			name:         "both_profiles_match_no_cloaking_suspected",
+			serverHTML:   gamblingHTML, // both profiles get gambling content
+			engine:       newFakeEngineWithBothProfilesMatch(),
+			wantState:    verdict.StateSuspected,
+			wantCloaking: false,
+			wantProfile:  string(fetch.ProfileBrowser), // first profile with match
 		},
 	}
 
@@ -254,7 +238,6 @@ func TestScanRun_GooglebotOnlyCloaking(t *testing.T) {
 
 			config := newTestConfig()
 			config.AllowPrivate = true // httptest uses localhost
-			config.DisableCloaking = tt.disableCloaking
 
 			fetcherConfig := fetch.FetcherConfig{
 				MaxBody:      config.MaxBody,
@@ -322,10 +305,11 @@ func TestScanRun_GooglebotOnlyCloaking(t *testing.T) {
 			}
 
 			// For cloaking_enabled case, verify cloaking was detected by checking state promotion
-			// Score should be 0 (no technical match) but MaxScore should be 70
+			// Score should be 70 (best overall considered match, including keyword-only per PRD FR4)
+			// MaxScore should be 70 (keyword match)
 			if tt.wantCloaking {
-				if result.Verdict.Score != 0 {
-					t.Errorf("Expected Score=0 (no technical match) for cloaking promotion, got %d", result.Verdict.Score)
+				if result.Verdict.Score != 70 {
+					t.Errorf("Expected Score=70 (best overall considered match) for cloaking promotion, got %d", result.Verdict.Score)
 				}
 				if result.Verdict.MaxScore != 70 {
 					t.Errorf("Expected MaxScore=70 (keyword match), got %d", result.Verdict.MaxScore)
@@ -601,9 +585,10 @@ func TestScanRun_ConfirmedRecordHasAllFields(t *testing.T) {
 	t.Logf("Verdict: state=%s, score=%d, maxScore=%d, matches=%d, profile=%s",
 		v.State, v.Score, v.MaxScore, len(v.Matches), v.Profile)
 
-	// Verify confirmed or suspected state
-	if v.State != verdict.StateConfirmed && v.State != verdict.StateSuspected {
-		t.Errorf("Expected confirmed or suspected state, got %s", v.State)
+	// With the fake engine (keyword match score 70), verdict should be suspected per PRD FR4:
+	// keyword-only, score >= minScore (60) but < confirmScore (80) -> suspected
+	if v.State != verdict.StateSuspected {
+		t.Errorf("Expected suspected state (keyword score 70 >= minScore 60 < confirmScore 80), got %s", v.State)
 	}
 
 	// Verify every confirmed/suspected record has required fields
