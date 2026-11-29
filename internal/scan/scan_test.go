@@ -291,15 +291,16 @@ func TestScanRun_GooglebotOnlyCloaking(t *testing.T) {
 				t.Errorf("Expected state=%s, got %s", tt.wantState, result.Verdict.State)
 			}
 
-			// Verify that for confirmed/suspected states, MaxScore >= minScore (tightened assertion)
-			if result.Verdict.State.IsPositive() {
+			// Verify MaxScore threshold per PRD FR4: for confirmed/suspected, MaxScore >= minScore;
+			// for other states, MaxScore < minScore (or 0). Use exact expected state, not IsPositive().
+			switch tt.wantState {
+			case verdict.StateConfirmed, verdict.StateSuspected:
 				if result.Verdict.MaxScore < config.MinScore {
-					t.Errorf("Expected MaxScore >= %d for confirmed/suspected, got %d", config.MinScore, result.Verdict.MaxScore)
+					t.Errorf("Expected MaxScore >= %d for %s, got %d", config.MinScore, tt.wantState, result.Verdict.MaxScore)
 				}
-			} else {
-				// For non-positive states, MaxScore should be 0 or < minScore
+			default:
 				if result.Verdict.MaxScore >= config.MinScore {
-					t.Errorf("Expected MaxScore < %d for non-positive state %s, got %d", config.MinScore, result.Verdict.State, result.Verdict.MaxScore)
+					t.Errorf("Expected MaxScore < %d for %s, got %d", config.MinScore, tt.wantState, result.Verdict.MaxScore)
 				}
 			}
 
