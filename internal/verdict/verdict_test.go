@@ -506,10 +506,10 @@ func (e *SinkholeError) Error() string { return "blocked by sinkhole (spamhaus)"
 // TestDetectCloaking tests the detectCloaking function directly.
 func TestDetectCloaking(t *testing.T) {
 	tests := []struct {
-		name           string
-		fetchResults   map[string]*fetch.FetchResult
-		matches        map[string][]engine.Match
-		wantCloaking   bool
+		name         string
+		fetchResults map[string]*fetch.FetchResult
+		matches      map[string][]engine.Match
+		wantCloaking bool
 	}{
 		{
 			name: "googlebot_matches_browser_no_match_cloaking_true",
@@ -589,7 +589,7 @@ func TestDetectCloaking(t *testing.T) {
 	}
 }
 
-// TestDetectCloakingDisabled verifies that when detectCloaking returns false,
+// TestDetermineVerdict_CloakingPromotionDependsOnDetectCloaking verifies that when detectCloaking returns false,
 // suspected verdicts are NOT promoted to confirmed.
 // This test demonstrates that the cloaking promotion logic depends on detectCloaking.
 func TestDetermineVerdict_CloakingPromotionDependsOnDetectCloaking(t *testing.T) {
@@ -614,4 +614,252 @@ func TestDetermineVerdict_CloakingPromotionDependsOnDetectCloaking(t *testing.T)
 	// the verdict would be StateSuspected (score 70 >= minScore 60 but < confirmScore 80).
 	// The scan_test.go TestScanRun_GooglebotOnlyCloaking "cloaking_disabled_stays_suspected" case
 	// verifies this integration behavior.
+}
+
+// TestDetermineVerdict_ThreeKeywordRules tests the case where 3 distinct keyword rules
+// with scores >= minScore should result in confirmed (distinctKw >= 3).
+func TestDetermineVerdict_ThreeKeywordRules(t *testing.T) {
+	host := "three-kw.example.com"
+	fetchResults := map[string]*fetch.FetchResult{
+		"browser": makeFetchResult("<html>judi online slot gacor</html>", nil),
+	}
+
+	// Three keyword rules: Judol_1(70), Judol_2(75), Judol_5(75)
+	// All >= minScore (60), distinctKw = 3 -> confirmed per PRD
+	matches := map[string][]engine.Match{
+		"browser": {
+			makeMatch("Judol_1", rules.FamilyKeywords, 70, "$a"),
+			makeMatch("Judol_2", rules.FamilyKeywords, 75, "$b"),
+			makeMatch("Judol_5", rules.FamilyKeywords, 75, "$c"),
+		},
+	}
+	config := DefaultVerdictConfig()
+
+	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+
+	if v.State != StateConfirmed {
+		t.Errorf("State = %v, want %v (3 keyword rules >= minScore -> confirmed)", v.State, StateConfirmed)
+	}
+	if v.MaxScore != 75 {
+		t.Errorf("MaxScore = %d, want 75", v.MaxScore)
+	}
+	if v.Score != 75 {
+		t.Errorf("Score = %d, want 75 (best overall)", v.Score)
+	}
+}
+
+// TestDetermineVerdict_AnchorTextPlusKeyword tests the case where a technical match
+// (AnchorText family = blackseo) plus a keyword match -> confirmed.
+func TestDetermineVerdict_AnchorTextPlusKeyword(t *testing.T) {
+	host := "anchor-kw.example.com"
+	fetchResults := map[string]*fetch.FetchResult{
+		"browser": makeFetchResult("<html>anchor text content</html>", nil),
+	}
+
+	// AnchorText (Judol_BlackSEO_AnchorText_1) is technical (blackseo) with score 75
+	// Judol_1 is keyword with score 70
+	// technical + keyword -> confirmed per PRD
+	matches := map[string][]engine.Match{
+		"browser": {
+			makeMatch("Judol_BlackSEO_AnchorText_1", rules.FamilyBlackSEO, 75, "$a"),
+			makeMatch("Judol_1", rules.FamilyKeywords, 70, "$b"),
+		},
+	}
+	config := DefaultVerdictConfig()
+
+	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+
+	if v.State != StateConfirmed {
+		t.Errorf("State = %v, want %v (technical + keyword -> confirmed)", v.State, StateConfirmed)
+	}
+	if v.MaxScore != 75 {
+		t.Errorf("MaxScore = %d, want 75", v.MaxScore)
+	}
+	if v.Score != 75 {
+		t.Errorf("Score = %d, want 75 (best overall)", v.Score)
+	}
+}
+
+// TestDetermineVerdict_KeywordAlone tests the case where a single keyword rule
+// with score >= minScore but < confirmScore -> suspected.
+func TestDetermineVerdict_KeywordAlone(t *testing.T) {
+	host := "keyword-alone.example.com"
+	fetchResults := map[string]*fetch.FetchResult{
+		"browser": makeFetchResult("<html>judi online</html>", nil),
+	}
+
+	// Single keyword rule Judol_1 with score 70 (>= minScore 60, < confirmScore 80)
+	// Should be suspected (keyword-only, below confirmScore)
+	matches := map[string][]engine.Match{
+		"browser": {
+			makeMatch("Judol_1", rules.FamilyKeywords, 70, "$a"),
+		},
+	}
+	config := DefaultVerdictConfig()
+
+	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+
+	if v.State != StateSuspected {
+		t.Errorf("State = %v, want %v (keyword alone >= minScore < confirmScore -> suspected)", v.State, StateSuspected)
+	}
+	if v.MaxScore != 70 {
+		t.Errorf("MaxScore = %d, want 70", v.MaxScore)
+	}
+	if v.Score != 70 {
+		t.Errorf("Score = %d, want 70 (best overall)", v.Score)
+	}
+}
+
+// TestDetermineVerdict_Judol6Alone tests the case where Judol_6 (keywords family)
+// with score 80 (>= confirmScore 80) -> confirmed.
+func TestDetermineVerdict_Judol6Alone(t *testing.T) {
+	host := "judol6.example.com"
+	fetchResults := map[string]*fetch.FetchResult{
+		"browser": makeFetchResult("<html>content</html>", nil),
+	}
+
+	// Judol_6 is keywords family with score 80 (>= confirmScore 80)
+	// Should be confirmed (best >= confirmScore)
+	matches := map[string][]engine.Match{
+		"browser": {
+			makeMatch("Judol_6", rules.FamilyKeywords, 80, "$a"),
+		},
+	}
+	config := DefaultVerdictConfig()
+
+	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+
+	if v.State != StateConfirmed {
+		t.Errorf("State = %v, want %v (keyword score >= confirmScore -> confirmed)", v.State, StateConfirmed)
+	}
+	if v.MaxScore != 80 {
+		t.Errorf("MaxScore = %d, want 80", v.MaxScore)
+	}
+	if v.Score != 80 {
+		t.Errorf("Score = %d, want 80 (best overall)", v.Score)
+	}
+}
+
+// TestDetermineVerdict_TechnicalKeywordBelowMinScore tests the case where
+// technical 75 + keyword 70 with --min-score 80 -> both ignored -> clean.
+func TestDetermineVerdict_TechnicalKeywordBelowMinScore(t *testing.T) {
+	host := "below-min.example.com"
+	fetchResults := map[string]*fetch.FetchResult{
+		"browser": makeFetchResult("<html>content</html>", nil),
+	}
+
+	// Technical (blackseo) score 75, keyword score 70
+	// But minScore is 80, so both are below minScore -> ignored -> clean
+	matches := map[string][]engine.Match{
+		"browser": {
+			makeMatch("Judol_BlackSEO_Inject_1", rules.FamilyBlackSEO, 75, "$a"),
+			makeMatch("Judol_1", rules.FamilyKeywords, 70, "$b"),
+		},
+	}
+	config := VerdictConfig{
+		MinScore:     80,
+		ConfirmScore: 80,
+	}
+
+	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+
+	if v.State != StateClean {
+		t.Errorf("State = %v, want %v (both below minScore -> clean)", v.State, StateClean)
+	}
+	// MaxScore is max among ALL matches (including those below minScore)
+	if v.MaxScore != 75 {
+		t.Errorf("MaxScore = %d, want 75 (max among all matches)", v.MaxScore)
+	}
+	// Score is best among considered matches (>= minScore), so 0 when none qualify
+	if v.Score != 0 {
+		t.Errorf("Score = %d, want 0 (no qualifying matches)", v.Score)
+	}
+}
+
+// TestDetermineVerdict_CloakingPromotion tests that cloaking promotes suspected -> confirmed.
+func TestDetermineVerdict_CloakingPromotion(t *testing.T) {
+	host := "cloaking-promo.example.com"
+	fetchResults := map[string]*fetch.FetchResult{
+		"browser":   {URL: "http://example.com", StatusCode: 200, Body: "benign content", Error: nil},
+		"googlebot": {URL: "http://example.com", StatusCode: 200, Body: "slot gacor gambling", Error: nil},
+	}
+	// Keyword match with score 70 (>= minScore 60, < confirmScore 80) -> suspected
+	// But cloaking detected (googlebot matches, browser doesn't) -> promoted to confirmed
+	matches := map[string][]engine.Match{
+		"googlebot": {{Rule: engine.Rule{Identifier: "Judol_1", Family: "keywords", Score: 70}, Score: 70}},
+	}
+	config := DefaultVerdictConfig()
+
+	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+
+	if v.State != StateConfirmed {
+		t.Errorf("State = %v, want %v (cloaking promotion suspected -> confirmed)", v.State, StateConfirmed)
+	}
+	if !v.Cloaking {
+		t.Errorf("Cloaking = false, want true (cloaking detected)")
+	}
+	if v.MaxScore != 70 {
+		t.Errorf("MaxScore = %d, want 70", v.MaxScore)
+	}
+	if v.Score != 70 {
+		t.Errorf("Score = %d, want 70 (best overall)", v.Score)
+	}
+}
+
+// TestDetermineVerdict_CloakingFlagWhenConfirmedByScore tests that cloaking flag is set
+// even when the verdict is confirmed by score alone (best >= confirmScore).
+func TestDetermineVerdict_CloakingFlagWhenConfirmedByScore(t *testing.T) {
+	host := "cloaking-score.example.com"
+	fetchResults := map[string]*fetch.FetchResult{
+		"browser":   {URL: "http://example.com", StatusCode: 200, Body: "benign content", Error: nil},
+		"googlebot": {URL: "http://example.com", StatusCode: 200, Body: "slot gacor gambling", Error: nil},
+	}
+	// Technical match with score 90 (>= confirmScore 80) -> confirmed by score
+	// But profiles disagree -> cloaking flag should still be set
+	matches := map[string][]engine.Match{
+		"googlebot": {{Rule: engine.Rule{Identifier: "Judol_BlackSEO_Inject_1", Family: "blackseo", Score: 90}, Score: 90}},
+	}
+	config := DefaultVerdictConfig()
+
+	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+
+	if v.State != StateConfirmed {
+		t.Errorf("State = %v, want %v (score >= confirmScore -> confirmed)", v.State, StateConfirmed)
+	}
+	if !v.Cloaking {
+		t.Errorf("Cloaking = false, want true (cloaking detected even when confirmed by score)")
+	}
+	if v.MaxScore != 90 {
+		t.Errorf("MaxScore = %d, want 90", v.MaxScore)
+	}
+	if v.Score != 90 {
+		t.Errorf("Score = %d, want 90 (best overall)", v.Score)
+	}
+}
+
+// TestDetermineVerdict_Regression_Judol1Judol2Judol5 tests the original bug:
+// Judol_1(70)+Judol_2(75)+Judol_5(75) was yielding suspected, but should be confirmed.
+// This is a regression test to prevent the bug from reoccurring.
+func TestDetermineVerdict_Regression_Judol1Judol2Judol5(t *testing.T) {
+	host := "regression.example.com"
+	fetchResults := map[string]*fetch.FetchResult{
+		"browser": makeFetchResult("<html>judi online slot gacor</html>", nil),
+	}
+
+	// Original failing case: 3 keyword rules (70,75,75)
+	// Should be confirmed (distinctKw >= 3)
+	matches := map[string][]engine.Match{
+		"browser": {
+			makeMatch("Judol_1", rules.FamilyKeywords, 70, "$a"),
+			makeMatch("Judol_2", rules.FamilyKeywords, 75, "$b"),
+			makeMatch("Judol_5", rules.FamilyKeywords, 75, "$c"),
+		},
+	}
+	config := DefaultVerdictConfig()
+
+	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+
+	if v.State != StateConfirmed {
+		t.Errorf("State = %v, want %v (regression: 3 keyword rules -> confirmed)", v.State, StateConfirmed)
+	}
 }

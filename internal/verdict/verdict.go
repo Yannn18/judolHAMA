@@ -64,9 +64,8 @@ func (v VerdictState) IsError() bool {
 
 // VerdictConfig holds configuration for verdict determination.
 type VerdictConfig struct {
-	MinScore       int  // minimum score for suspected (default: 60)
-	ConfirmScore   int  // minimum score for confirmed (default: 80)
-	DisableCloaking bool // if true, skip cloaking detection (for testing)
+	MinScore     int // minimum score for suspected (default: 60)
+	ConfirmScore int // minimum score for confirmed (default: 80)
 }
 
 // DefaultVerdictConfig returns the default verdict configuration.
@@ -103,19 +102,12 @@ type Verdict struct {
 }
 
 // DetermineVerdict determines the verdict for a host based on fetch results and rule matches.
-// It implements the PRD section 5.4 / 9 logic:
-// 1. If fetch error (dead/unreachable/sinkholed) -> error state
-// 2. If non-text content -> non_text
-// 3. If empty body -> empty
-// 4. If blocked/challenge/parked/needs_render page -> those states
-// 5. If technical family rule matches with score >= confirmScore -> confirmed
-// 6. If technical family rule matches with score >= minScore -> suspected
-// 7. If keyword family matches with score >= confirmScore -> confirmed
-// 8. If keyword family matches with score >= minScore -> suspected (keyword-only)
-// 9. If technical + keyword combination -> confirmed
-// 10. If >=3 distinct keyword rules -> confirmed
-// 11. If cloaking detected (one profile matches, another doesn't) -> promote suspected to confirmed
-// 12. Otherwise -> clean
+// It implements the PRD FR4 logic:
+// 1. Consider only matches with score >= minScore from remotely applicable families. If none, fall through to page-kind states / clean.
+// 2. best = max considered score; techs = technical matches; kws = keyword matches; distinctKw = number of distinct keyword rules.
+// 3. confirmed if best >= confirmScore, or (techs and kws both non-empty), or distinctKw >= 3. Otherwise suspected.
+// 4. Set cloaking=true whenever profiles disagree (any path) and promote suspected -> confirmed.
+// 5. Result score = best overall; the JSONL `score` must match (also keyword-only).
 func DetermineVerdict(
 	host string,
 	fetchResults map[string]*fetch.FetchResult,
@@ -155,12 +147,13 @@ func DetermineVerdict(
 				Family:    family,
 			}
 			allMatches = append(allMatches, matchInfo)
-			if score > v.MaxScore {
-				v.MaxScore = score
-			}
 		}
 	}
 	v.Matches = allMatches
+
+	// MaxScore and Score will be computed from considered matches
+	v.MaxScore = 0
+	v.Score = 0
 
 	// Check for non-text content first (specific error)
 	for _, result := range fetchResults {
@@ -224,89 +217,71 @@ func DetermineVerdict(
 		return v
 	}
 
-	// Separate matches by family
-	var technicalMatches []MatchInfo
-	var keywordMatches []MatchInfo
-	keywordRuleNames := make(map[string]bool)
-
+	// STEP 1: Filter matches by minScore and remote applicability
+	var consideredMatches []MatchInfo
 	for _, match := range allMatches {
 		family := rules.Family(match.Family)
+		if rules.CanApplyRemotely(family) && match.Score >= config.MinScore {
+			consideredMatches = append(consideredMatches, match)
+		}
+	}
+
+	// If no considered matches, fall through to clean
+	if len(consideredMatches) == 0 {
+		v.State = StateClean
+		return v
+	}
+
+	// STEP 2: Compute best, techs, kws, distinctKw
+	best := 0
+	var techs []MatchInfo
+	var kws []MatchInfo
+	kwRuleNames := make(map[string]bool)
+
+	for _, match := range consideredMatches {
+		if match.Score > best {
+			best = match.Score
+		}
+		family := rules.Family(match.Family)
 		if rules.IsTechnicalFamily(family) && rules.CanApplyRemotely(family) {
-			technicalMatches = append(technicalMatches, match)
+			techs = append(techs, match)
 		}
 		if family == rules.FamilyKeywords && rules.CanApplyRemotely(family) {
-			keywordMatches = append(keywordMatches, match)
-			keywordRuleNames[match.Rule] = true
+			kws = append(kws, match)
+			kwRuleNames[match.Rule] = true
 		}
 	}
+	distinctKw := len(kwRuleNames)
 
-	// Find highest scoring technical match
-	maxTechnicalScore := 0
-	for _, m := range technicalMatches {
-		if m.Score > maxTechnicalScore {
-			maxTechnicalScore = m.Score
-		}
+	// Set v.MaxScore and v.Score to best among considered matches (0 if no considered matches)
+	v.MaxScore = best
+	v.Score = best
+
+	// STEP 3: Determine base state
+	confirmed := false
+	if best >= config.ConfirmScore {
+		confirmed = true
+	} else if len(techs) > 0 && len(kws) > 0 {
+		confirmed = true
+	} else if distinctKw >= 3 {
+		confirmed = true
 	}
 
-	// Find highest scoring keyword match
-	maxKeywordScore := 0
-	for _, m := range keywordMatches {
-		if m.Score > maxKeywordScore {
-			maxKeywordScore = m.Score
-		}
-	}
-
-	// Set v.Score to highest technical score (for backwards compatibility)
-	v.Score = maxTechnicalScore
-
-	// Check for confirmed by technical family
-	if maxTechnicalScore >= config.ConfirmScore {
+	if confirmed {
 		v.State = StateConfirmed
-		return v
-	}
-
-	// Check for suspected by technical family
-	if maxTechnicalScore >= config.MinScore {
+	} else {
 		v.State = StateSuspected
-		// Check for cloaking promotion
-		if !config.DisableCloaking && detectCloaking(fetchResults, matches) {
+	}
+
+	// STEP 4: Cloaking detection and promotion
+	cloaking := detectCloaking(fetchResults, matches)
+	if cloaking {
+		v.Cloaking = true
+		if v.State == StateSuspected {
 			v.State = StateConfirmed
-			v.Cloaking = true
 		}
-		return v
 	}
 
-	// Check for confirmed by keyword family (score >= confirmScore)
-	if maxKeywordScore >= config.ConfirmScore {
-		v.State = StateConfirmed
-		return v
-	}
-
-	// Check for suspected by keyword family (score >= minScore but < confirmScore)
-	if maxKeywordScore >= config.MinScore {
-		v.State = StateSuspected
-		// Check for cloaking promotion
-		if !config.DisableCloaking && detectCloaking(fetchResults, matches) {
-			v.State = StateConfirmed
-			v.Cloaking = true
-		}
-		return v
-	}
-
-	// Check for technical + keyword combination -> confirmed
-	if len(technicalMatches) > 0 && len(keywordMatches) > 0 {
-		v.State = StateConfirmed
-		return v
-	}
-
-	// Check for >=3 distinct keyword rules -> confirmed
-	if len(keywordRuleNames) >= 3 {
-		v.State = StateConfirmed
-		return v
-	}
-
-	// No qualifying matches
-	v.State = StateClean
 	return v
 }
 
