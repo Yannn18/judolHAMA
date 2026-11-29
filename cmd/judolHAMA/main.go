@@ -257,7 +257,7 @@ func main() {
 		defer csvWriter.Close()
 	}
 
-	// For resume, get already processed hosts
+	// For resume, get already processed hosts and filter entries BEFORE dispatching to worker pool
 	var processedHosts map[string]bool
 	if resume {
 		processedHosts, err = output.ResumeReader(outputFile)
@@ -268,6 +268,24 @@ func main() {
 		if !quiet && len(processedHosts) > 0 {
 			fmt.Fprintf(os.Stderr, "Resuming: %d hosts already processed\n", len(processedHosts))
 		}
+
+		// Filter out already processed hosts BEFORE dispatching to worker pool
+		// This avoids wasting resources fetching/scanning already-done hosts
+		var filteredEntries []input.InputEntry
+		skipped := 0
+		for _, entry := range entries {
+			if processedHosts[entry.Host] {
+				skipped++
+				continue
+			}
+			filteredEntries = append(filteredEntries, entry)
+		}
+		if skipped > 0 {
+			if !quiet {
+				fmt.Fprintf(os.Stderr, "Skipping %d already processed hosts\n", skipped)
+			}
+			entries = filteredEntries
+		}
 	}
 
 	// Progress tracking
@@ -275,14 +293,9 @@ func main() {
 	total := len(entries)
 	startTime := time.Now()
 
-	// Result handler
+	// Result handler (no resume filtering needed - already done before scan.Run)
 	resultHandler := func(result *scan.Result) error {
 		if result == nil || result.Verdict == nil {
-			return nil
-		}
-
-		// Skip if already processed (resume)
-		if processedHosts != nil && processedHosts[result.Verdict.Host] {
 			return nil
 		}
 
