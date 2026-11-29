@@ -255,8 +255,8 @@ func DetermineVerdict(
 	}
 	distinctKw := len(kwRuleNames)
 
-	// Set v.MaxScore and v.Score to best among considered matches (0 if no considered matches)
-	v.MaxScore = best
+	// v.MaxScore was already set to max of ALL matches during collection (lines 150-152)
+	// v.Score should be best among considered matches (0 if no considered matches)
 	v.Score = best
 
 	// STEP 3: Determine base state
