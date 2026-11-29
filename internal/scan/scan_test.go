@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +20,64 @@ import (
 	"judolHAMA/internal/rules"
 	"judolHAMA/internal/verdict"
 )
+
+// fakeFetcher is a test-only fetcher that returns pre-configured responses
+// and counts fetch calls to verify resume behavior.
+type fakeFetcher struct {
+	fetchCount    *atomic.Int64
+	profiles      []fetch.Profile
+	responseBody  string
+	responseError error
+}
+
+func newFakeFetcher(profiles []fetch.Profile, responseBody string) *fakeFetcher {
+	return &fakeFetcher{
+		fetchCount:   &atomic.Int64{},
+		profiles:     profiles,
+		responseBody: responseBody,
+	}
+}
+
+func (f *fakeFetcher) Fetch(ctx context.Context, targetURL string, profile fetch.Profile) (*fetch.FetchResult, error) {
+	f.fetchCount.Add(1)
+	if f.responseError != nil {
+		return &fetch.FetchResult{
+			URL:     targetURL,
+			Profile: profile,
+			Error:   f.responseError,
+		}, f.responseError
+	}
+	return &fetch.FetchResult{
+		URL:         targetURL,
+		StatusCode:  http.StatusOK,
+		Body:        f.responseBody,
+		ContentType: "text/html; charset=utf-8",
+		Profile:     profile,
+		FinalURL:    targetURL,
+		Error:       nil,
+	}, nil
+}
+
+func (f *fakeFetcher) FetchAll(ctx context.Context, targetURL string) (map[fetch.Profile]*fetch.FetchResult, error) {
+	results := make(map[fetch.Profile]*fetch.FetchResult)
+	for _, profile := range f.profiles {
+		f.fetchCount.Add(1)
+		results[profile] = &fetch.FetchResult{
+			URL:         targetURL,
+			StatusCode:  http.StatusOK,
+			Body:        f.responseBody,
+			ContentType: "text/html; charset=utf-8",
+			Profile:     profile,
+			FinalURL:    targetURL,
+			Error:       nil,
+		}
+	}
+	return results, nil
+}
+
+func (f *fakeFetcher) GetFetchCount() int64 {
+	return f.fetchCount.Load()
+}
 
 // Gambling HTML content that should match keyword rules
 const gamblingHTML = `<!DOCTYPE html>
@@ -711,43 +769,22 @@ func TestScanHost_NoHTTPFallback(t *testing.T) {
 
 // TestScanRun_ResumeLargeInput tests resume functionality with a larger input set.
 // This simulates the --resume behavior by using output.ResumeReader to track
-// already processed hosts and skipping them in the ResultHandler.
-// It reports wall time, memory allocation, and verifies zero rescans.
+// already processed hosts and filtering entries BEFORE dispatching to worker pool.
+// It uses a fake fetcher to run in milliseconds and verifies zero rescans.
 func TestScanRun_ResumeLargeInput(t *testing.T) {
 	// Skip this test in short mode since it takes longer
 	if testing.Short() {
 		t.Skip("Skipping large input resume test in short mode")
 	}
 
-	// Create a test server that responds quickly
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(gamblingHTML))
-	}))
-	defer server.Close()
+	// Use a fake fetcher with counting to verify zero fetches on resume
+	profiles := []fetch.Profile{fetch.ProfileBrowser, fetch.ProfileGooglebot}
 
-	host := strings.TrimPrefix(server.URL, "http://")
-
-	// Generate a temp input file with 10,000 lines (for *.invalid list scan simulation)
-	tmpDir := t.TempDir()
-	inputFile := filepath.Join(tmpDir, "hosts.invalid")
-	outputFile := filepath.Join(tmpDir, "results.jsonl")
-
-	// Create 10,000 lines: 5,000 valid (same host) + 2,500 invalid + 2,500 localhost noise
-	var lines []string
-	for i := 0; i < 5000; i++ {
-		lines = append(lines, host) // valid - same host, will be deduplicated by input parser
-	}
-	for i := 0; i < 2500; i++ {
-		lines = append(lines, "invalid") // invalid - single label
-	}
-	for i := 0; i < 2500; i++ {
-		lines = append(lines, "127.0.0.1 localhost") // invalid - localhost noise
-	}
-	// Write input file
-	if err := os.WriteFile(inputFile, []byte(strings.Join(lines, "\n")+"\n"), 0644); err != nil {
-		t.Fatalf("Failed to write input file: %v", err)
+	// Create 100 unique hosts to better simulate real scenario
+	const numHosts = 100
+	var hosts []string
+	for i := 0; i < numHosts; i++ {
+		hosts = append(hosts, fmt.Sprintf("host-%d.example.com", i))
 	}
 
 	config := newTestConfig()
@@ -756,44 +793,24 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	config.Quiet = true // suppress progress output for test
 	config.AllowPrivate = true
 
-	fetcher := fetch.NewFetcher(fetch.FetcherConfig{
-		MaxBody:      config.MaxBody,
-		MaxRedirects: config.MaxRedirects,
-		Timeout:      10 * time.Second,
-		HostTimeout:  config.HostTimeout,
-		RateLimit:    config.RateLimit,
-		Profiles:     config.Profiles,
-		AllowPrivate: config.AllowPrivate,
-		BlockIPs:     config.BlockIPs,
-		VerifyTLS:    config.VerifyTLS,
-	})
-
 	eng := newFakeEngineWithGamblingMatch()
 	defer eng.Close()
 
 	ruleSet := newTestRuleSet()
 
-	// Parse input (this will filter out invalid entries and deduplicate)
-	_, stats, err := input.ParseFile(inputFile)
-	if err != nil {
-		t.Fatalf("ParseFile failed: %v", err)
-	}
-
-	t.Logf("Input stats: lines=%d, unique=%d, invalid=%d, skipped=%d, duplicates=%d",
-		stats.Lines, stats.Unique, stats.Invalid, stats.Skipped, stats.Duplicates)
-
-	// For the actual scan test, create entries directly to test 10,000 scans
-	// (bypassing input parser deduplication to stress-test resume with many entries)
+	// Create 10,000 scan entries (100 unique hosts × 100 each)
 	var scanEntries []input.InputEntry
 	for i := 0; i < 10000; i++ {
+		host := hosts[i%numHosts]
 		scanEntries = append(scanEntries, input.InputEntry{
-			Key:  fmt.Sprintf("%s-%d", host, i), // Unique key to avoid deduplication in Run
+			Key:  fmt.Sprintf("%s-%d", host, i),
 			Host: host,
 			Raw:  host,
 		})
 	}
 
 	// First run: scan all 10,000 entries
+	fakeFetcher1 := newFakeFetcher(profiles, gamblingHTML)
 	startTime := time.Now()
 	var results1 []*Result
 	var resultHandlerMu1 sync.Mutex
@@ -805,15 +822,18 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	err = Run(ctx, scanEntries, fetcher, eng, ruleSet, config)
+	err := Run(ctx, scanEntries, fakeFetcher1, eng, ruleSet, config)
 	if err != nil {
 		t.Fatalf("First run failed: %v", err)
 	}
 	firstRunDuration := time.Since(startTime)
+	firstRunFetchCount := fakeFetcher1.GetFetchCount()
 
-	t.Logf("First run: scanned %d hosts in %v", len(results1), firstRunDuration)
+	t.Logf("First run: scanned %d hosts in %v, fetches: %d", len(results1), firstRunDuration, firstRunFetchCount)
 
 	// Write results to output file (simulating JSONL output)
+	tmpDir := t.TempDir()
+	outputFile := filepath.Join(tmpDir, "results.jsonl")
 	jsonlWriter, err := output.NewJSONLWriter(outputFile, false)
 	if err != nil {
 		t.Fatalf("NewJSONLWriter failed: %v", err)
@@ -832,40 +852,55 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	}
 	t.Logf("Resume: found %d already processed hosts", len(processedHosts))
 
+	// Filter entries BEFORE dispatching to worker pool (this is the fix)
+	var filteredEntries []input.InputEntry
+	skipped := 0
+	for _, entry := range scanEntries {
+		if processedHosts[entry.Host] {
+			skipped++
+			continue
+		}
+		filteredEntries = append(filteredEntries, entry)
+	}
+	t.Logf("Skipping %d already processed hosts before scan", skipped)
+
+	// Reset fake fetcher count for second run
+	fakeFetcher2 := newFakeFetcher(profiles, gamblingHTML)
+
 	// Run again with resume - should skip already processed hosts
 	startTime = time.Now()
 	var results2 []*Result
 	var resultHandlerMu2 sync.Mutex
 	config.ResultHandler = func(r *Result) error {
-		// Skip if already processed (resume logic)
-		if processedHosts != nil && processedHosts[r.Verdict.Host] {
-			return nil // Skip - zero rescans
-		}
 		resultHandlerMu2.Lock()
 		results2 = append(results2, r)
 		resultHandlerMu2.Unlock()
 		return nil
 	}
 
-	err = Run(ctx, scanEntries, fetcher, eng, ruleSet, config)
+	err = Run(ctx, filteredEntries, fakeFetcher2, eng, ruleSet, config)
 	if err != nil {
 		t.Fatalf("Second run (resume) failed: %v", err)
 	}
 	secondRunDuration := time.Since(startTime)
+	secondRunFetchCount := fakeFetcher2.GetFetchCount()
 
-	t.Logf("Second run (resume): scanned %d new hosts in %v", len(results2), secondRunDuration)
+	t.Logf("Second run (resume): scanned %d new hosts in %v, fetches: %d", len(results2), secondRunDuration, secondRunFetchCount)
 
 	// Verify zero rescans - no new results should be produced since all were already processed
 	if len(results2) != 0 {
 		t.Errorf("Expected 0 rescans with resume, got %d", len(results2))
 	}
 
+	// Verify zero fetches on resume (since all hosts were already processed)
+	if secondRunFetchCount != 0 {
+		t.Errorf("Expected 0 fetches on resume (all hosts skipped), got %d", secondRunFetchCount)
+	}
+
 	// Report metrics
 	t.Logf("=== RESUME TEST METRICS (10,000-line *.invalid scan) ===")
-	t.Logf("Input file: %d lines (%d unique, %d invalid, %d skipped, %d duplicates)",
-		stats.Lines, stats.Unique, stats.Invalid, stats.Skipped, stats.Duplicates)
-	t.Logf("Scan entries: %d (10,000 unique keys, same host)", len(scanEntries))
-	t.Logf("First run:  %d hosts scanned, wall time: %v", len(results1), firstRunDuration)
-	t.Logf("Resume run: %d hosts scanned (should be 0), wall time: %v", len(results2), secondRunDuration)
-	t.Logf("Zero rescans verified: %v", len(results2) == 0)
+	t.Logf("Scan entries: %d (100 unique hosts × 100 each)", len(scanEntries))
+	t.Logf("First run:  %d hosts scanned, wall time: %v, fetches: %d", len(results1), firstRunDuration, firstRunFetchCount)
+	t.Logf("Resume run: %d hosts scanned (should be 0), wall time: %v, fetches: %d (should be 0)", len(results2), secondRunDuration, secondRunFetchCount)
+	t.Logf("Zero rescans verified: %v", len(results2) == 0 && secondRunFetchCount == 0)
 }

@@ -49,8 +49,15 @@ type Result struct {
 	Error    error
 }
 
+// FetcherInterface defines the methods needed by the scanner.
+// This allows using a fake fetcher in tests.
+type FetcherInterface interface {
+	FetchAll(ctx context.Context, targetURL string) (map[fetch.Profile]*fetch.FetchResult, error)
+	Fetch(ctx context.Context, targetURL string, profile fetch.Profile) (*fetch.FetchResult, error)
+}
+
 // ScanHost scans a single host with all configured profiles.
-func ScanHost(ctx context.Context, host string, fetcher *fetch.Fetcher, eng engine.Engine, ruleSet *rules.RuleSet, markers *page.MarkerSet, config ScanConfig) *Result {
+func ScanHost(ctx context.Context, host string, fetcher FetcherInterface, eng engine.Engine, ruleSet *rules.RuleSet, markers *page.MarkerSet, config ScanConfig) *Result {
 	// Try HTTPS first
 	targetURL := "https://" + host
 
@@ -171,7 +178,7 @@ func ScanHost(ctx context.Context, host string, fetcher *fetch.Fetcher, eng engi
 }
 
 // Run runs the scanner with the given configuration.
-func Run(ctx context.Context, entries []input.InputEntry, fetcher *fetch.Fetcher, eng engine.Engine, ruleSet *rules.RuleSet, config ScanConfig) error {
+func Run(ctx context.Context, entries []input.InputEntry, fetcher FetcherInterface, eng engine.Engine, ruleSet *rules.RuleSet, config ScanConfig) error {
 	if len(entries) == 0 {
 		return nil
 	}
