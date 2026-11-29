@@ -650,8 +650,9 @@ func TestScanHost_HTTPSToHTTPFallback(t *testing.T) {
 	ctx := context.Background()
 	result := ScanHost(ctx, host, fetcher, eng, ruleSet, config.Markers, config)
 
-	if result.Verdict.State != verdict.StateConfirmed && result.Verdict.State != verdict.StateSuspected {
-		t.Errorf("Expected confirmed/suspected with HTTP fallback, got %s", result.Verdict.State)
+	// Per PRD FR4: keyword-only score 70 >= minScore 60 < confirmScore 80 -> suspected
+	if result.Verdict.State != verdict.StateSuspected {
+		t.Errorf("Expected suspected state with HTTP fallback, got %s", result.Verdict.State)
 	}
 	t.Logf("HTTP fallback result: state=%s, fetch_url=%s", result.Verdict.State, result.FetchURL)
 }

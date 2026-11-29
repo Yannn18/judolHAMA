@@ -27,6 +27,10 @@ test-race-iter:
 fmt:
 	gofmt -w .
 
+# Check formatting (exits non-zero if files need formatting)
+fmt-check:
+	@gofmt -l . | grep -q . && echo "Files need formatting:" && gofmt -l . && exit 1 || echo "All files formatted"
+
 # Vet code
 vet:
 	go vet ./...
@@ -48,6 +52,9 @@ fetch-rules:
 
 # Development workflow: fmt, vet, test, build-noyara
 dev: lint test build-noyara
+
+# Development workflow with format check
+dev-check: fmt-check vet test build-noyara
 
 # Check if classic YARA dependencies are available
 check-deps:

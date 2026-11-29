@@ -147,12 +147,14 @@ func DetermineVerdict(
 				Family:    family,
 			}
 			allMatches = append(allMatches, matchInfo)
+			if score > v.MaxScore {
+				v.MaxScore = score
+			}
 		}
 	}
 	v.Matches = allMatches
 
-	// MaxScore and Score will be computed from considered matches
-	v.MaxScore = 0
+	// Score will be computed from considered matches
 	v.Score = 0
 
 	// Check for non-text content first (specific error)
