@@ -277,9 +277,9 @@ func Run(ctx context.Context, entries []input.InputEntry, fetcher FetcherInterfa
 
 			result := ScanHost(hostCtx, entry.Key, entry.Host, fetcher, eng, ruleSet, config.Markers, config)
 
-			// If the host context was cancelled (explicit cancellation or timeout),
-			// do not produce output for this host (allows --resume to rescan it)
-			if hostCtx.Err() == context.Canceled || hostCtx.Err() == context.DeadlineExceeded {
+			// Only suppress output if the PARENT context was explicitly cancelled.
+			// Host timeout (DeadlineExceeded) should produce an "unreachable" verdict.
+			if ctx.Err() == context.Canceled {
 				return
 			}
 
