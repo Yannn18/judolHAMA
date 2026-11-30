@@ -88,6 +88,7 @@ type MatchInfo struct {
 
 // Verdict represents the final verdict for a host.
 type Verdict struct {
+	Key       string // input entry key (full URL for explicit targets, host otherwise)
 	Host      string
 	State     VerdictState
 	Score     int // highest score among matching technical rules
@@ -109,6 +110,7 @@ type Verdict struct {
 // 4. Set cloaking=true whenever profiles disagree (any path) and promote suspected -> confirmed.
 // 5. Result score = best overall; the JSONL `score` must match (also keyword-only).
 func DetermineVerdict(
+	key string, // input entry key (full URL for explicit targets, host otherwise)
 	host string,
 	fetchResults map[string]*fetch.FetchResult,
 	matches map[string][]engine.Match, // profile -> matches
@@ -116,6 +118,7 @@ func DetermineVerdict(
 	config VerdictConfig,
 ) *Verdict {
 	v := &Verdict{
+		Key:       key,
 		Host:      host,
 		Matches:   nil,
 		MaxScore:  0,

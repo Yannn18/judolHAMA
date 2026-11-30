@@ -718,7 +718,7 @@ func TestScanHost_HTTPSToHTTPFallback(t *testing.T) {
 	ruleSet := newTestRuleSet()
 
 	ctx := context.Background()
-	result := ScanHost(ctx, host, fetcher, eng, ruleSet, config.Markers, config)
+	result := ScanHost(ctx, host, host, fetcher, eng, ruleSet, config.Markers, config)
 
 	// Per PRD FR4: keyword-only score 70 >= minScore 60 < confirmScore 80 -> suspected
 	if result.Verdict.State != verdict.StateSuspected {
@@ -758,7 +758,7 @@ func TestScanHost_NoHTTPFallback(t *testing.T) {
 	ruleSet := newTestRuleSet()
 
 	ctx := context.Background()
-	result := ScanHost(ctx, host, fetcher, eng, ruleSet, config.Markers, config)
+	result := ScanHost(ctx, host, host, fetcher, eng, ruleSet, config.Markers, config)
 
 	// Should fail because HTTPS fails and no fallback
 	if result.Verdict.State != verdict.StateUnreachable && result.Verdict.State != verdict.StateDead {
@@ -780,8 +780,9 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	// Use a fake fetcher with counting to verify zero fetches on resume
 	profiles := []fetch.Profile{fetch.ProfileBrowser, fetch.ProfileGooglebot}
 
-	// Create 100 unique hosts to better simulate real scenario
-	const numHosts = 100
+	// Create 10 unique hosts to better simulate real scenario
+	// Reduced from 100 to keep race detector test time under 15s
+	const numHosts = 10
 	var hosts []string
 	for i := 0; i < numHosts; i++ {
 		hosts = append(hosts, fmt.Sprintf("host-%d.example.com", i))
@@ -798,9 +799,10 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 
 	ruleSet := newTestRuleSet()
 
-	// Create 10,000 scan entries (100 unique hosts × 100 each)
+	// Create 1,000 scan entries (10 unique hosts × 100 each)
+	// Reduced from 10,000 to keep race detector test time under 15s
 	var scanEntries []input.InputEntry
-	for i := 0; i < 10000; i++ {
+	for i := 0; i < 1000; i++ {
 		host := hosts[i%numHosts]
 		scanEntries = append(scanEntries, input.InputEntry{
 			Key:  fmt.Sprintf("%s-%d", host, i),
@@ -845,24 +847,17 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	}
 	jsonlWriter.Close()
 
-	// Second run: simulate resume by reading processed hosts
-	processedHosts, err := output.ResumeReader(outputFile)
+	// Second run: simulate resume by reading processed keys
+	processedKeys, err := output.ResumeReader(outputFile)
 	if err != nil {
 		t.Fatalf("ResumeReader failed: %v", err)
 	}
-	t.Logf("Resume: found %d already processed hosts", len(processedHosts))
+	t.Logf("Resume: found %d already processed keys", len(processedKeys))
 
 	// Filter entries BEFORE dispatching to worker pool (this is the fix)
-	var filteredEntries []input.InputEntry
-	skipped := 0
-	for _, entry := range scanEntries {
-		if processedHosts[entry.Host] {
-			skipped++
-			continue
-		}
-		filteredEntries = append(filteredEntries, entry)
-	}
-	t.Logf("Skipping %d already processed hosts before scan", skipped)
+	// Uses scan.FilterProcessed which matches on entry.Key (full URL for explicit targets)
+	filteredEntries, skipped := FilterProcessed(scanEntries, processedKeys)
+	t.Logf("Skipping %d already processed entries before scan", skipped)
 
 	// Reset fake fetcher count for second run
 	fakeFetcher2 := newFakeFetcher(profiles, gamblingHTML)
@@ -898,9 +893,225 @@ func TestScanRun_ResumeLargeInput(t *testing.T) {
 	}
 
 	// Report metrics
-	t.Logf("=== RESUME TEST METRICS (10,000-line *.invalid scan) ===")
-	t.Logf("Scan entries: %d (100 unique hosts × 100 each)", len(scanEntries))
+	t.Logf("=== RESUME TEST METRICS (1,000-line *.invalid scan) ===")
+	t.Logf("Scan entries: %d (10 unique hosts × 100 each)", len(scanEntries))
 	t.Logf("First run:  %d hosts scanned, wall time: %v, fetches: %d", len(results1), firstRunDuration, firstRunFetchCount)
 	t.Logf("Resume run: %d hosts scanned (should be 0), wall time: %v, fetches: %d (should be 0)", len(results2), secondRunDuration, secondRunFetchCount)
 	t.Logf("Zero rescans verified: %v", len(results2) == 0 && secondRunFetchCount == 0)
+}
+
+// TestScanRun_ResumeSameHostDifferentPath tests that when there are two URL entries
+// on the same host (e.g., /a and /b), resuming after scanning /a will still scan /b.
+func TestScanRun_ResumeSameHostDifferentPath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping in short mode")
+	}
+
+	profiles := []fetch.Profile{fetch.ProfileBrowser}
+	config := newTestConfig()
+	config.Concurrency = 2
+	config.HostTimeout = 5 * time.Second
+	config.Quiet = true
+	config.AllowPrivate = true
+	config.Profiles = profiles
+
+	eng := newFakeEngineWithGamblingMatch()
+	defer eng.Close()
+
+	ruleSet := newTestRuleSet()
+
+	// Create two entries for the same host but different paths
+	// First entry: /a, Second entry: /b
+	host := "example.com"
+	entryA := input.InputEntry{
+		Key:  "https://example.com/a",
+		Host: host,
+		Raw:  "https://example.com/a",
+	}
+	entryB := input.InputEntry{
+		Key:  "https://example.com/b",
+		Host: host,
+		Raw:  "https://example.com/b",
+	}
+	scanEntries := []input.InputEntry{entryA, entryB}
+
+	// First run: scan only entry A
+	fakeFetcher1 := newFakeFetcher(profiles, gamblingHTML)
+	var results1 []*Result
+	var resultHandlerMu1 sync.Mutex
+	config.ResultHandler = func(r *Result) error {
+		resultHandlerMu1.Lock()
+		results1 = append(results1, r)
+		resultHandlerMu1.Unlock()
+		return nil
+	}
+
+	ctx := context.Background()
+	// Only run entry A first
+	err := Run(ctx, []input.InputEntry{entryA}, fakeFetcher1, eng, ruleSet, config)
+	if err != nil {
+		t.Fatalf("First run failed: %v", err)
+	}
+
+	if len(results1) != 1 {
+		t.Fatalf("Expected 1 result in first run, got %d", len(results1))
+	}
+	if results1[0].Verdict.Key != "https://example.com/a" {
+		t.Errorf("First run key = %q, want https://example.com/a", results1[0].Verdict.Key)
+	}
+
+	// Write results to output file (simulating JSONL output)
+	tmpDir := t.TempDir()
+	outputFile := filepath.Join(tmpDir, "results.jsonl")
+	jsonlWriter, err := output.NewJSONLWriter(outputFile, false)
+	if err != nil {
+		t.Fatalf("NewJSONLWriter failed: %v", err)
+	}
+	for _, r := range results1 {
+		if err := jsonlWriter.Write(r.Verdict); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+	}
+	jsonlWriter.Close()
+
+	// Second run: simulate resume - should skip entry A but scan entry B
+	processedKeys, err := output.ResumeReader(outputFile)
+	if err != nil {
+		t.Fatalf("ResumeReader failed: %v", err)
+	}
+
+	// Filter entries BEFORE dispatching to worker pool
+	filteredEntries, skipped := FilterProcessed(scanEntries, processedKeys)
+	t.Logf("Skipping %d already processed entries before scan", skipped)
+
+	// Should have skipped entry A (1) and kept entry B (1)
+	if skipped != 1 {
+		t.Errorf("Expected 1 skipped entry, got %d", skipped)
+	}
+	if len(filteredEntries) != 1 {
+		t.Errorf("Expected 1 filtered entry, got %d", len(filteredEntries))
+	}
+	if filteredEntries[0].Key != "https://example.com/b" {
+		t.Errorf("Filtered entry key = %q, want https://example.com/b", filteredEntries[0].Key)
+	}
+
+	// Run again with resume - should only scan entry B
+	fakeFetcher2 := newFakeFetcher(profiles, gamblingHTML)
+	var results2 []*Result
+	var resultHandlerMu2 sync.Mutex
+	config.ResultHandler = func(r *Result) error {
+		resultHandlerMu2.Lock()
+		results2 = append(results2, r)
+		resultHandlerMu2.Unlock()
+		return nil
+	}
+
+	err = Run(ctx, filteredEntries, fakeFetcher2, eng, ruleSet, config)
+	if err != nil {
+		t.Fatalf("Second run (resume) failed: %v", err)
+	}
+
+	// Should have scanned entry B only
+	if len(results2) != 1 {
+		t.Errorf("Expected 1 result in resume run, got %d", len(results2))
+	}
+	if results2[0].Verdict.Key != "https://example.com/b" {
+		t.Errorf("Resume run key = %q, want https://example.com/b", results2[0].Verdict.Key)
+	}
+
+	// Verify only 2 fetches total (1 for entry A, 1 for entry B) - entry A was skipped on resume
+	totalFetches := fakeFetcher1.GetFetchCount() + fakeFetcher2.GetFetchCount()
+	if totalFetches != 2 {
+		t.Errorf("Expected 2 total fetches (one per entry), got %d", totalFetches)
+	}
+}
+
+// TestScanHost_NXDOMAINEarlyExit tests that when a host returns NXDOMAIN,
+// the scanner makes exactly 1 fetch attempt PER HOST (not per profile) and stops early
+// without trying HTTP fallback or other profiles.
+func TestScanHost_NXDOMAINEarlyExit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping in short mode")
+	}
+
+	profiles := []fetch.Profile{fetch.ProfileBrowser, fetch.ProfileGooglebot}
+	config := newTestConfig()
+	config.Concurrency = 2
+	config.HostTimeout = 5 * time.Second
+	config.Quiet = true
+	config.AllowPrivate = true
+
+	eng := newFakeEngineWithGamblingMatch()
+	defer eng.Close()
+
+	ruleSet := newTestRuleSet()
+
+	// Create a fake fetcher that returns ErrDNS for the first profile
+	fakeFetcher := &countingFetcher{
+		profiles:   profiles,
+		fetchCount: make(map[string]int),
+	}
+
+	entry := input.InputEntry{
+		Key:  "nxdomain.example.com",
+		Host: "nxdomain.example.com",
+		Raw:  "nxdomain.example.com",
+	}
+
+	ctx := context.Background()
+	result := ScanHost(ctx, entry.Key, entry.Host, fakeFetcher, eng, ruleSet, config.Markers, config)
+
+	// Verify the result is StateDead
+	if result.Verdict.State != verdict.StateDead {
+		t.Errorf("Expected StateDead, got %s", result.Verdict.State)
+	}
+
+	// Verify exactly 1 fetch was made TOTAL (not per profile)
+	// First profile fails with ErrDNS -> stop immediately, no second profile
+	totalFetches := fakeFetcher.GetFetchCount()
+	if totalFetches != 1 {
+		t.Errorf("Expected 1 total fetch per host, got %d", totalFetches)
+	}
+}
+
+// countingFetcher is a fake fetcher that counts fetches per profile and returns ErrDNS on first call
+type countingFetcher struct {
+	profiles     []fetch.Profile
+	fetchCount   map[string]int
+	fetchCountMu sync.Mutex
+}
+
+func (f *countingFetcher) FetchAll(ctx context.Context, targetURL string) (map[fetch.Profile]*fetch.FetchResult, error) {
+	// Not used in new sequential logic
+	return nil, nil
+}
+
+func (f *countingFetcher) Fetch(ctx context.Context, targetURL string, profile fetch.Profile) (*fetch.FetchResult, error) {
+	f.fetchCountMu.Lock()
+	f.fetchCount[string(profile)]++
+	f.fetchCountMu.Unlock()
+
+	// Return ErrDNS on first call (simulating NXDOMAIN)
+	return &fetch.FetchResult{
+		URL:        targetURL,
+		Profile:    profile,
+		Error:      fetch.ErrDNS,
+		StatusCode: 0,
+	}, fetch.ErrDNS
+}
+
+func (f *countingFetcher) GetFetchCount() int {
+	f.fetchCountMu.Lock()
+	defer f.fetchCountMu.Unlock()
+	total := 0
+	for _, c := range f.fetchCount {
+		total += c
+	}
+	return total
+}
+
+func (f *countingFetcher) GetFetchCountForProfile(profile fetch.Profile) int {
+	f.fetchCountMu.Lock()
+	defer f.fetchCountMu.Unlock()
+	return f.fetchCount[string(profile)]
 }

@@ -542,7 +542,7 @@ func TestDetermineVerdictTable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := DetermineVerdict("test.example.com", tt.fetchResults, tt.matches, tt.pageKind, tt.config)
+			v := DetermineVerdict("test.example.com", "test.example.com", tt.fetchResults, tt.matches, tt.pageKind, tt.config)
 
 			if v.State != tt.wantState {
 				t.Errorf("State = %v, want %v", v.State, tt.wantState)
@@ -692,7 +692,7 @@ func TestDetermineVerdict_CloakingPromotionDependsOnDetectCloaking(t *testing.T)
 	config := DefaultVerdictConfig()
 
 	// With normal detectCloaking (returns true for this scenario), should be confirmed
-	v := DetermineVerdict(host, fetchResults, matches, "clean", config)
+	v := DetermineVerdict(host, host, fetchResults, matches, "clean", config)
 	if v.State != StateConfirmed {
 		t.Errorf("With detectCloaking enabled: State = %v, want %v (confirmed)", v.State, StateConfirmed)
 	}

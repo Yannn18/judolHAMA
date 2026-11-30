@@ -14,6 +14,7 @@ import (
 
 func makeTestVerdict(host, state string, score, maxScore int, cloaking bool) *verdict.Verdict {
 	return &verdict.Verdict{
+		Key:       host,
 		Host:      host,
 		State:     verdict.VerdictState(state),
 		Score:     score,

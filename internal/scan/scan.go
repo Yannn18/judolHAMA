@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -57,26 +58,85 @@ type FetcherInterface interface {
 }
 
 // ScanHost scans a single host with all configured profiles.
-func ScanHost(ctx context.Context, host string, fetcher FetcherInterface, eng engine.Engine, ruleSet *rules.RuleSet, markers *page.MarkerSet, config ScanConfig) *Result {
-	// Try HTTPS first
+// key is the input entry key (full URL for explicit targets, host otherwise) used for resume deduplication.
+func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, eng engine.Engine, ruleSet *rules.RuleSet, markers *page.MarkerSet, config ScanConfig) *Result {
+	// Try HTTPS first with sequential profile fetching
+	// Stop on terminal error (DNS, blocked IP) - exactly 1 fetch attempt per host for dead hosts
+	// Continue on other errors (try next profile)
+	// Try all profiles for cloaking detection unless terminal error
 	targetURL := "https://" + host
+	fetchResults := make(map[fetch.Profile]*fetch.FetchResult)
 
-	fetchResults, _ := fetcher.FetchAll(ctx, targetURL)
+	var terminalError error
+	hasSuccessfulFetch := false
 
-	// Check if all profiles failed with non-2xx or error, try HTTP fallback
-	allFailed := true
-	for _, res := range fetchResults {
-		if res != nil && res.Error == nil && res.StatusCode >= 200 && res.StatusCode < 300 {
-			allFailed = false
-			break
+	for _, profile := range config.Profiles {
+		result, err := fetcher.Fetch(ctx, targetURL, profile)
+		if result != nil {
+			fetchResults[profile] = result
+		}
+
+		if err != nil {
+			// Check if it's a terminal error (DNS, blocked IP)
+			if errors.Is(err, fetch.ErrDNS) || errors.Is(err, fetch.ErrBlockedIP) {
+				terminalError = err
+				break // Stop immediately - no more profiles, no HTTP fallback
+			}
+			// For other errors (timeout, connection refused), continue to next profile
+			continue
+		}
+
+		// Success - got a response
+		hasSuccessfulFetch = true
+		// Continue to next profile for cloaking detection
+	}
+
+	// If all profiles failed with terminal error, no HTTP fallback
+	if terminalError != nil && !hasSuccessfulFetch {
+		pageKind := "dead"
+		if errors.Is(terminalError, fetch.ErrBlockedIP) {
+			pageKind = "sinkholed"
+		}
+
+		// Convert fetchResults for verdict
+		fetchResultsStr := make(map[string]*fetch.FetchResult)
+		for profile, result := range fetchResults {
+			fetchResultsStr[string(profile)] = result
+		}
+
+		v := verdict.DetermineVerdict(key, host, fetchResultsStr, nil, pageKind, verdict.VerdictConfig{
+			MinScore:     config.MinScore,
+			ConfirmScore: config.ConfirmScore,
+		})
+		v.FetchURL = targetURL
+
+		return &Result{
+			Host:     host,
+			Verdict:  v,
+			FetchURL: targetURL,
+			Error:    nil,
 		}
 	}
 
-	if allFailed && !config.NoHTTPFallback {
-		// Try HTTP fallback
+	// If no successful fetch and no terminal error, try HTTP fallback
+	// HTTP fallback only if ALL profiles failed with non-terminal errors
+	if !hasSuccessfulFetch && !config.NoHTTPFallback {
 		httpURL := "http://" + host
-		fetchResults, _ = fetcher.FetchAll(ctx, httpURL)
-		targetURL = httpURL
+		for _, profile := range config.Profiles {
+			result, err := fetcher.Fetch(ctx, httpURL, profile)
+			if result != nil {
+				fetchResults[profile] = result
+			}
+			if err != nil {
+				if errors.Is(err, fetch.ErrDNS) || errors.Is(err, fetch.ErrBlockedIP) {
+					break // Terminal error, stop
+				}
+				continue
+			}
+			hasSuccessfulFetch = true
+			targetURL = httpURL
+			// Continue to next profile for cloaking detection
+		}
 	}
 
 	// Analyze page content from browser profile (default)
@@ -158,7 +218,7 @@ func ScanHost(ctx context.Context, host string, fetcher FetcherInterface, eng en
 		fetchResultsStr[string(profile)] = result
 	}
 
-	v := verdict.DetermineVerdict(host, fetchResultsStr, matches, pageKind, verdictConfig)
+	v := verdict.DetermineVerdict(key, host, fetchResultsStr, matches, pageKind, verdictConfig)
 	v.FetchURL = finalFetchURL
 
 	// Save evidence if configured
@@ -213,7 +273,7 @@ func Run(ctx context.Context, entries []input.InputEntry, fetcher FetcherInterfa
 			hostCtx, cancel := context.WithTimeout(ctx, config.HostTimeout)
 			defer cancel()
 
-			result := ScanHost(hostCtx, entry.Host, fetcher, eng, ruleSet, config.Markers, config)
+			result := ScanHost(hostCtx, entry.Key, entry.Host, fetcher, eng, ruleSet, config.Markers, config)
 
 			// Handle result
 			if config.ResultHandler != nil {
@@ -322,4 +382,23 @@ func trimSpace(s string) string {
 		end--
 	}
 	return s[start:end]
+}
+
+// FilterProcessed filters out entries that have already been processed.
+// It returns the filtered entries and the count of skipped entries.
+// The processed map should use the same key as input.Entry.Key (full URL for explicit targets, host otherwise).
+func FilterProcessed(entries []input.InputEntry, processed map[string]bool) ([]input.InputEntry, int) {
+	if len(processed) == 0 {
+		return entries, 0
+	}
+	var filtered []input.InputEntry
+	skipped := 0
+	for _, entry := range entries {
+		if processed[entry.Key] {
+			skipped++
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered, skipped
 }

@@ -99,7 +99,7 @@ func (w *JSONLWriter) Write(v *verdict.Verdict) error {
 
 	// Create a JSON-serializable struct
 	output := JSONLVerdict{
-		Key:               v.Host, // Using host as key for simplicity
+		Key:               v.Key, // Use input entry key (full URL for explicit targets)
 		Host:              v.Host,
 		URL:               v.FetchURL,
 		State:             string(v.State),
@@ -264,8 +264,9 @@ func (w *CSVWriter) Close() error {
 	return nil
 }
 
-// ResumeReader reads existing JSONL output to determine which hosts have already been processed.
+// ResumeReader reads existing JSONL output to determine which entries have already been processed.
 // It handles truncated last lines gracefully.
+// Returns a map keyed by entry.Key (full URL for explicit targets, host otherwise).
 func ResumeReader(path string) (map[string]bool, error) {
 	processed := make(map[string]bool)
 
@@ -286,8 +287,8 @@ func ResumeReader(path string) (map[string]bool, error) {
 			// Ignore errors (including truncated last line)
 			break
 		}
-		if v.Host != "" {
-			processed[v.Host] = true
+		if v.Key != "" {
+			processed[v.Key] = true
 		}
 	}
 

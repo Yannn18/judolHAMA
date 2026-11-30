@@ -257,32 +257,25 @@ func main() {
 		defer csvWriter.Close()
 	}
 
-	// For resume, get already processed hosts and filter entries BEFORE dispatching to worker pool
-	var processedHosts map[string]bool
+	// For resume, get already processed keys and filter entries BEFORE dispatching to worker pool
+	var processedKeys map[string]bool
 	if resume {
-		processedHosts, err = output.ResumeReader(outputFile)
+		processedKeys, err = output.ResumeReader(outputFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error reading resume file: %v\n", err)
 			os.Exit(2)
 		}
-		if !quiet && len(processedHosts) > 0 {
-			fmt.Fprintf(os.Stderr, "Resuming: %d hosts already processed\n", len(processedHosts))
+		if !quiet && len(processedKeys) > 0 {
+			fmt.Fprintf(os.Stderr, "Resuming: %d entries already processed\n", len(processedKeys))
 		}
 
-		// Filter out already processed hosts BEFORE dispatching to worker pool
-		// This avoids wasting resources fetching/scanning already-done hosts
-		var filteredEntries []input.InputEntry
-		skipped := 0
-		for _, entry := range entries {
-			if processedHosts[entry.Host] {
-				skipped++
-				continue
-			}
-			filteredEntries = append(filteredEntries, entry)
-		}
+		// Filter out already processed entries BEFORE dispatching to worker pool
+		// This avoids wasting resources fetching/scanning already-done entries
+		// Uses scan.FilterProcessed which matches on entry.Key (full URL for explicit targets)
+		filteredEntries, skipped := scan.FilterProcessed(entries, processedKeys)
 		if skipped > 0 {
 			if !quiet {
-				fmt.Fprintf(os.Stderr, "Skipping %d already processed hosts\n", skipped)
+				fmt.Fprintf(os.Stderr, "Skipping %d already processed entries\n", skipped)
 			}
 			entries = filteredEntries
 		}

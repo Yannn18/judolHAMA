@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -26,6 +27,9 @@ var ErrTooManyRedirects = errors.New("too many redirects")
 
 // ErrBlockedIP is returned when the resolved IP is in a blocked range.
 var ErrBlockedIP = errors.New("blocked IP address")
+
+// ErrDNS is returned when a DNS lookup fails (NXDOMAIN, timeout, etc.).
+var ErrDNS = errors.New("DNS lookup failed")
 
 // Profile represents a fetch profile with custom headers.
 type Profile string
@@ -199,7 +203,7 @@ func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool)
 		// Resolve the host to IPs
 		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", ErrDNS, err)
 		}
 
 		for _, ip := range ips {
@@ -213,7 +217,15 @@ func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool)
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}
-		return dialer.DialContext(ctx, network, addr)
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			// Check if it's a DNS-related error from dial
+			if isDNSError(err) {
+				return nil, fmt.Errorf("%w: %v", ErrDNS, err)
+			}
+			return nil, err
+		}
+		return conn, nil
 	}
 }
 
@@ -489,4 +501,30 @@ func (rl *RateLimiter) Wait(ctx context.Context) error {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+// isDNSError checks if the error is a DNS-related error.
+// This matches errors from net.DefaultResolver.LookupIP and net.Dialer.DialContext.
+func isDNSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := err.Error()
+	errLower := strings.ToLower(errStr)
+	dnsPatterns := []string{
+		"no such host",
+		"nxdomain",
+		"dns",
+		"lookup",
+		"resolve",
+		"unknown host",
+		"name or service not known",
+		"i/o timeout", // dial timeout often indicates DNS issues
+	}
+	for _, p := range dnsPatterns {
+		if strings.Contains(errLower, p) {
+			return true
+		}
+	}
+	return false
 }

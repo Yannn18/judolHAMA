@@ -2,10 +2,10 @@
 bin/
 *.exe
 *.test
-judolHAMA
+/judolHAMA
 
 # Go
-go.sum
+#go.sum
 vendor/
 
 # Rules (fetched at runtime via fetch-rules.sh)
@@ -47,7 +47,7 @@ id_ed25519*
 *.gcp/credentials
 
 # Test data (generated)
-testdata/*.html
+!testdata/*.html
 !testdata/benign.html
 !testdata/blocked.html
 !testdata/challenge.html
