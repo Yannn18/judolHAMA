@@ -2,6 +2,9 @@ package verdict
 
 import (
 	"errors"
+	"net"
+	"os"
+	"syscall"
 	"testing"
 
 	"judolHAMA/internal/engine"
@@ -578,18 +581,31 @@ func TestFormatVerdict(t *testing.T) {
 	}
 }
 
-// Simple error types for testing
+// Simple error types for testing - use real error types from fetch package
+// and net package to match what ClassifyError expects.
+
+// DNSError wraps fetch.ErrDNS to simulate NXDOMAIN
 type DNSError struct{}
 
-func (e *DNSError) Error() string { return "dial tcp: lookup dead.example.com: no such host" }
+func (e *DNSError) Error() string { return "lookup dead.example.com: no such host" }
 
+func (e *DNSError) Unwrap() error { return fetch.ErrDNS }
+
+// ConnectionError wraps a net.OpError to simulate connection refused
 type ConnectionError struct{}
 
 func (e *ConnectionError) Error() string { return "dial tcp 1.2.3.4:80: connect: connection refused" }
 
+func (e *ConnectionError) Unwrap() error {
+	return &net.OpError{Op: "dial", Net: "tcp", Addr: nil, Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}
+}
+
+// SinkholeError wraps fetch.ErrBlockedIP
 type SinkholeError struct{}
 
-func (e *SinkholeError) Error() string { return "blocked by sinkhole (spamhaus)" }
+func (e *SinkholeError) Error() string { return "blocked IP address" }
+
+func (e *SinkholeError) Unwrap() error { return fetch.ErrBlockedIP }
 
 // TestDetectCloaking tests the detectCloaking function directly.
 func TestDetectCloaking(t *testing.T) {
