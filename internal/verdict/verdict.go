@@ -1,8 +1,10 @@
 package verdict
 
 import (
+	"errors"
 	"fmt"
-	"strings"
+	"net"
+	"os"
 	"time"
 
 	"judolHAMA/internal/engine"
@@ -40,6 +42,71 @@ const (
 	StateDead        VerdictState = "dead"
 	StateUnreachable VerdictState = "unreachable"
 )
+
+// ErrKind classifies the type of fetch error for verdict determination.
+type ErrKind int
+
+const (
+	ErrKindUnknown      ErrKind = iota
+	ErrKindDNS                  // Permanent DNS error (NXDOMAIN) -> StateDead
+	ErrKindDNSTemporary         // Temporary DNS error (SERVFAIL, timeout) -> StateUnreachable
+	ErrKindConnection           // Connection error (refused, timeout, unreachable) -> StateUnreachable
+	ErrKindSinkhole             // Sinkhole/blocked IP -> StateSinkholed
+	ErrKindBlockedIP            // Explicitly blocked IP -> StateSinkholed
+	ErrKindNonText              // Non-text content -> StateNonText
+)
+
+// ClassifyError classifies a fetch error into an ErrKind using errors.Is/errors.As
+// instead of string matching. This is robust against error wrapping.
+func ClassifyError(err error) ErrKind {
+	if err == nil {
+		return ErrKindUnknown
+	}
+	// Check for sentinel errors first (they are wrapped with %w, so errors.Is works)
+	if errors.Is(err, fetch.ErrDNS) {
+		return ErrKindDNS
+	}
+	if errors.Is(err, fetch.ErrDNSTemporary) {
+		return ErrKindDNSTemporary
+	}
+	if errors.Is(err, fetch.ErrBlockedIP) {
+		return ErrKindBlockedIP
+	}
+	if errors.Is(err, fetch.ErrNonTextContent) {
+		return ErrKindNonText
+	}
+	// Check for DNS errors via errors.As
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.IsNotFound {
+			return ErrKindDNS
+		}
+		// Temporary DNS error (timeout, SERVFAIL, etc.)
+		if dnsErr.IsTemporary {
+			return ErrKindDNSTemporary
+		}
+		// Other DNS errors treated as temporary
+		return ErrKindDNSTemporary
+	}
+	// Connection errors - check for common patterns
+	// Since we can't use string matching, we check for net.OpError which wraps connection errors
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		// Timeout errors (including dial timeout)
+		if opErr.Timeout() {
+			return ErrKindConnection
+		}
+		// Other connection errors (refused, reset, unreachable)
+		return ErrKindConnection
+	}
+	// Check for syscall errors (connection refused, etc.)
+	var sysErr *os.SyscallError
+	if errors.As(err, &sysErr) {
+		return ErrKindConnection
+	}
+	// Default to connection error for any other network error
+	return ErrKindConnection
+}
 
 // IsPositive returns true if the verdict indicates a positive detection.
 func (v VerdictState) IsPositive() bool {
@@ -171,31 +238,31 @@ func DetermineVerdict(
 	// Check for fetch errors
 	for _, result := range fetchResults {
 		if result.Error != nil {
-			errStr := result.Error.Error()
-			v.Error = errStr
+			v.Error = result.Error.Error()
 
-			// Classify error type
-			// Check for temporary DNS errors first (SERVFAIL, timeout, etc.) -> Unreachable
-			if isTempDNSErr(errStr) {
+			// Classify error type using ErrKind (robust against error wrapping)
+			errKind := ClassifyError(result.Error)
+			switch errKind {
+			case ErrKindDNSTemporary:
 				v.State = StateUnreachable
 				return v
-			}
-			// Check for permanent DNS errors (NXDOMAIN, etc.) -> Dead
-			if isDNSErr(errStr) {
+			case ErrKindDNS:
 				v.State = StateDead
 				return v
-			}
-			if isConnectionErr(errStr) {
+			case ErrKindConnection:
+				v.State = StateUnreachable
+				return v
+			case ErrKindSinkhole, ErrKindBlockedIP:
+				v.State = StateSinkholed
+				return v
+			case ErrKindNonText:
+				v.State = StateNonText
+				return v
+			default:
+				// Unknown error -> unreachable
 				v.State = StateUnreachable
 				return v
 			}
-			if isSinkholeErr(errStr) {
-				v.State = StateSinkholed
-				return v
-			}
-			// Generic error -> unreachable
-			v.State = StateUnreachable
-			return v
 		}
 	}
 
@@ -330,86 +397,6 @@ func detectCloaking(fetchResults map[string]*fetch.FetchResult, matches map[stri
 	}
 
 	return hasMatchProfile && hasNoMatchProfile
-}
-
-// isDNSErr checks if the error is a DNS-related error.
-func isDNSErr(err string) bool {
-	errLower := strings.ToLower(err)
-	// Check for common DNS error patterns
-	dnsPatterns := []string{
-		"no such host",
-		"nxdomain",
-		"dns",
-		"lookup",
-		"resolve",
-		"unknown host",
-		"name or service not known",
-	}
-	for _, p := range dnsPatterns {
-		if strings.Contains(errLower, p) {
-			return true
-		}
-	}
-	return false
-}
-
-// isConnectionErr checks if the error is a connection-related error.
-func isConnectionErr(err string) bool {
-	errLower := strings.ToLower(err)
-	connPatterns := []string{
-		"connection refused",
-		"connection reset",
-		"timeout",
-		"no route to host",
-		"network is unreachable",
-		"connect:",
-		"dial",
-		"i/o timeout",
-	}
-	for _, p := range connPatterns {
-		if strings.Contains(errLower, p) {
-			return true
-		}
-	}
-	return false
-}
-
-// isSinkholeErr checks if the error indicates a sinkhole.
-func isSinkholeErr(err string) bool {
-	errLower := strings.ToLower(err)
-	sinkholePatterns := []string{
-		"sinkhole",
-		"blocked",
-		"malware",
-		"phishing",
-		"spamhaus",
-		"sbl",
-		"xbl",
-		"pbl",
-	}
-	for _, p := range sinkholePatterns {
-		if strings.Contains(errLower, p) {
-			return true
-		}
-	}
-	return false
-}
-
-// isTempDNSErr checks if the error is a temporary DNS error (SERVFAIL, timeout, etc.).
-func isTempDNSErr(err string) bool {
-	errLower := strings.ToLower(err)
-	tempPatterns := []string{
-		"temporary",
-		"servfail",
-		"try again",
-		"retry",
-	}
-	for _, p := range tempPatterns {
-		if strings.Contains(errLower, p) {
-			return true
-		}
-	}
-	return false
 }
 
 // FormatVerdict formats a verdict as a human-readable string.
