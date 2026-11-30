@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProfileHeaders(t *testing.T) {
@@ -464,5 +465,248 @@ func TestRateLimiter(t *testing.T) {
 		if err := rl3.Wait(ctx); err != nil {
 			t.Fatalf("Wait failed with zero rate: %v", err)
 		}
+	}
+}
+
+// TestSSRF_NXDOMAIN tests that NXDOMAIN returns ErrDNS
+func TestSSRF_NXDOMAIN(t *testing.T) {
+	// Custom resolver that returns NXDOMAIN
+	nxResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
+		return nil, &net.DNSError{
+			Err:         "no such host",
+			Name:        host,
+			Server:      "test",
+			IsTimeout:   false,
+			IsTemporary: false,
+			IsNotFound:  true,
+		}
+	}
+
+	config := DefaultFetcherConfig()
+	config.Resolver = nxResolver
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	_, err := f.Fetch(ctx, "http://nxdomain.example.com/", ProfileBrowser)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	if !errors.Is(err, ErrDNS) {
+		t.Errorf("Expected ErrDNS, got %v (type: %T)", err, err)
+	}
+
+	// Should not be ErrDNSTemporary
+	if errors.Is(err, ErrDNSTemporary) {
+		t.Error("NXDOMAIN should not be ErrDNSTemporary")
+	}
+}
+
+// TestSSRF_DNSTemporary tests that temporary DNS errors return ErrDNSTemporary
+func TestSSRF_DNSTemporary(t *testing.T) {
+	// Custom resolver that returns SERVFAIL (temporary)
+	tempResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
+		return nil, &net.DNSError{
+			Err:         "SERVFAIL",
+			Name:        host,
+			Server:      "test",
+			IsTimeout:   false,
+			IsTemporary: true,
+			IsNotFound:  false,
+		}
+	}
+
+	config := DefaultFetcherConfig()
+	config.Resolver = tempResolver
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	_, err := f.Fetch(ctx, "http://servfail.example.com/", ProfileBrowser)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	if !errors.Is(err, ErrDNSTemporary) {
+		t.Errorf("Expected ErrDNSTemporary, got %v (type: %T)", err, err)
+	}
+
+	// Should not be ErrDNS
+	if errors.Is(err, ErrDNS) {
+		t.Error("SERVFAIL should not be ErrDNS")
+	}
+}
+
+// TestSSRF_PublicIPThenLoopback tests that resolver returning public IP first then loopback
+// dials the first IP only and cannot reach loopback (DNS rebinding protection)
+func TestSSRF_PublicIPThenLoopback(t *testing.T) {
+	var dialedAddr string
+	// Custom dialer that records what address was dialed
+	testDialer := func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialedAddr = address
+		// Try to connect to the address - will fail since it's not a real server
+		dialer := &net.Dialer{Timeout: 1 * time.Second}
+		return dialer.DialContext(ctx, network, address)
+	}
+
+	// Custom resolver that returns a public IP first, then loopback
+	mixedResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
+		return []net.IP{
+			net.ParseIP("8.8.8.8"),    // Public IP (Google DNS)
+			net.ParseIP("127.0.0.1"),  // Loopback - should NOT be dialed
+		}, nil
+	}
+
+	config := DefaultFetcherConfig()
+	config.Resolver = mixedResolver
+	config.Dialer = testDialer
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	_, err := f.Fetch(ctx, "http://mixed.example.com/", ProfileBrowser)
+
+	// The dialer should have been called with the public IP (8.8.8.8), not the loopback
+	if dialedAddr == "" {
+		t.Fatal("Dialer was not called")
+	}
+
+	// Verify it dialed the public IP, not the loopback
+	if !strings.Contains(dialedAddr, "8.8.8.8") {
+		t.Errorf("Expected dial to 8.8.8.8, got %q", dialedAddr)
+	}
+	if strings.Contains(dialedAddr, "127.0.0.1") {
+		t.Error("Dialer should not have been called with loopback address")
+	}
+
+	// The fetch will fail because 8.8.8.8:80 isn't an HTTP server, but that's expected
+	// The important thing is that it tried the correct IP
+	if err == nil {
+		t.Log("Fetch succeeded (unexpected but not an error for this test)")
+	} else {
+		t.Logf("Fetch failed as expected: %v", err)
+	}
+}
+
+// TestSSRF_CancelledContext tests that cancelled context propagates without ErrDNS
+// and no output line is written (so --resume rescans it)
+func TestSSRF_CancelledContext(t *testing.T) {
+	// Custom resolver that blocks until cancelled
+	blockingResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Hour):
+			return nil, context.DeadlineExceeded
+		}
+	}
+
+	config := DefaultFetcherConfig()
+	config.Resolver = blockingResolver
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// Cancel immediately
+	cancel()
+
+	_, err := f.Fetch(ctx, "http://example.com/", ProfileBrowser)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	// Should be context.Canceled, NOT ErrDNS or ErrDNSTemporary
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Expected context.Canceled, got %v (type: %T)", err, err)
+	}
+
+	if errors.Is(err, ErrDNS) {
+		t.Error("Cancelled context should not be classified as ErrDNS")
+	}
+	if errors.Is(err, ErrDNSTemporary) {
+		t.Error("Cancelled context should not be classified as ErrDNSTemporary")
+	}
+}
+
+// TestSSRF_BlockedIP tests that blocked IPs return ErrBlockedIP
+func TestSSRF_BlockedIP(t *testing.T) {
+	// Resolver returns a private IP (loopback)
+	privateResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+
+	config := DefaultFetcherConfig()
+	config.Resolver = privateResolver
+	config.AllowPrivate = false // Block private IPs
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	_, err := f.Fetch(ctx, "http://example.com/", ProfileBrowser)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	if !errors.Is(err, ErrBlockedIP) {
+		t.Errorf("Expected ErrBlockedIP, got %v (type: %T)", err, err)
+	}
+}
+
+// TestSSRF_ConnectErrorNotDNS tests that connect errors after successful lookup
+// are treated as unreachable, not ErrDNS
+func TestSSRF_ConnectErrorNotDNS(t *testing.T) {
+	var dialedAddr string
+	// Custom dialer that always fails with connection refused
+	failingDialer := func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialedAddr = address
+		return nil, &net.OpError{
+			Op:  "dial",
+			Net: network,
+			Addr: &net.TCPAddr{IP: net.ParseIP("8.8.8.8"), Port: 80},
+			Err: errors.New("connection refused"),
+		}
+	}
+
+	// Resolver returns a public IP
+	publicResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("8.8.8.8")}, nil
+	}
+
+	config := DefaultFetcherConfig()
+	config.Resolver = publicResolver
+	config.Dialer = failingDialer
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	_, err := f.Fetch(ctx, "http://example.com/", ProfileBrowser)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	// Should NOT be ErrDNS - it's a connect error after successful lookup
+	if errors.Is(err, ErrDNS) {
+		t.Errorf("Connect error after successful lookup should not be ErrDNS, got %v", err)
+	}
+	if errors.Is(err, ErrDNSTemporary) {
+		t.Errorf("Connect error after successful lookup should not be ErrDNSTemporary, got %v", err)
+	}
+
+	// Should be the original connection refused error
+	if !strings.Contains(err.Error(), "connection refused") {
+		t.Errorf("Expected connection refused error, got %v", err)
+	}
+
+	// Verify it dialed the IP directly
+	if dialedAddr == "" {
+		t.Fatal("Dialer was not called")
+	}
+	if !strings.Contains(dialedAddr, "8.8.8.8") {
+		t.Errorf("Expected dial to 8.8.8.8, got %q", dialedAddr)
 	}
 }
