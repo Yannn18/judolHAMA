@@ -28,8 +28,11 @@ var ErrTooManyRedirects = errors.New("too many redirects")
 // ErrBlockedIP is returned when the resolved IP is in a blocked range.
 var ErrBlockedIP = errors.New("blocked IP address")
 
-// ErrDNS is returned when a DNS lookup fails (NXDOMAIN, timeout, etc.).
-var ErrDNS = errors.New("DNS lookup failed")
+// ErrDNS is returned when a DNS lookup fails with NXDOMAIN (IsNotFound).
+var ErrDNS = errors.New("DNS lookup failed: NXDOMAIN")
+
+// ErrDNSTemporary is returned when a DNS lookup fails with a temporary error (timeout, SERVFAIL, etc.).
+var ErrDNSTemporary = errors.New("DNS lookup failed: temporary error")
 
 // Profile represents a fetch profile with custom headers.
 type Profile string
@@ -96,6 +99,10 @@ type Fetcher struct {
 	verifyTLS      bool
 	noHTTPFallback bool
 	mu             sync.Mutex
+
+	// Injectable for tests
+	resolver func(ctx context.Context, network, host string) ([]net.IP, error)
+	dialer   func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // FetcherConfig holds configuration for creating a Fetcher.
@@ -110,6 +117,11 @@ type FetcherConfig struct {
 	BlockIPs       []string
 	VerifyTLS      bool
 	NoHTTPFallback bool
+
+	// Optional: custom resolver for tests (e.g., to simulate NXDOMAIN)
+	Resolver func(ctx context.Context, network, host string) ([]net.IP, error)
+	// Optional: custom dialer for tests
+	Dialer func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 // DefaultFetcherConfig returns a default configuration.
@@ -139,16 +151,26 @@ func NewFetcher(config FetcherConfig) *Fetcher {
 		PublicSuffixList: publicsuffix.List,
 	})
 
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
+	// Use custom resolver/dialer if provided, otherwise use defaults
+	resolver := config.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver.LookupIP
+	}
+	dialer := config.Dialer
+	if dialer == nil {
+		dialer = (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		}).DialContext
+	}
+
+	transport := &http.Transport{
+		Proxy:               nil, // No env proxy - prevent proxy bypass
+		DialContext:         dialer, // Will be replaced with ssrfGuardedDialer
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        100,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
@@ -176,13 +198,15 @@ func NewFetcher(config FetcherConfig) *Fetcher {
 		blockIPs:       blockIPs,
 		verifyTLS:      config.VerifyTLS,
 		noHTTPFallback: config.NoHTTPFallback,
+		resolver:       resolver,
+		dialer:         dialer,
 	}
 
 	if config.RateLimit > 0 {
 		f.rateLimiter = NewRateLimiter(config.RateLimit)
 	}
 
-	// Set up SSRF-protected dialer
+	// Set up SSRF-protected dialer that dials CHECKED IPs directly
 	f.transport.DialContext = f.ssrfGuardedDialer(config.AllowPrivate, blockIPs)
 
 	if !config.VerifyTLS {
@@ -192,36 +216,72 @@ func NewFetcher(config FetcherConfig) *Fetcher {
 	return f
 }
 
-// ssrfGuardedDialer returns a dial function that blocks private/reserved IPs.
+// ssrfGuardedDialer returns a dial function that resolves the host, checks all IPs,
+// and dials the FIRST allowed IP directly to prevent DNS rebinding.
+// If the first allowed IP fails to connect, it does NOT fall through to other IPs.
 func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
 
-		// Resolve the host to IPs
-		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+		// Resolve the host to IPs using injected resolver
+		ips, err := f.resolver(ctx, "ip", host)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrDNS, err)
+			// Classify DNS error using errors.As
+			var dnsErr *net.DNSError
+			if errors.As(err, &dnsErr) {
+				if dnsErr.IsNotFound {
+					// NXDOMAIN - permanent failure
+					return nil, fmt.Errorf("%w: %v", ErrDNS, err)
+				}
+				// Temporary DNS error (timeout, SERVFAIL, etc.)
+				if dnsErr.IsTemporary {
+					return nil, fmt.Errorf("%w: %v", ErrDNSTemporary, err)
+				}
+				// Other DNS errors treated as temporary
+				return nil, fmt.Errorf("%w: %v", ErrDNSTemporary, err)
+			}
+			// Context cancelled - propagate without classification
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			// Other errors (e.g., network unreachable) treated as temporary
+			return nil, fmt.Errorf("%w: %v", ErrDNSTemporary, err)
 		}
 
+		// Check all resolved IPs against blocked ranges
+		// If ANY IP is blocked, reject the entire host (per SSRF best practice)
 		for _, ip := range ips {
 			if f.isBlockedIP(ip, allowPrivate, blockIPs) {
 				return nil, ErrBlockedIP
 			}
 		}
 
-		// All IPs are allowed, proceed with dial
-		dialer := &net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
+		// Find the FIRST allowed IP (not blocked)
+		var firstAllowedIP net.IP
+		for _, ip := range ips {
+			if !f.isBlockedIP(ip, allowPrivate, blockIPs) {
+				firstAllowedIP = ip
+				break
+			}
 		}
-		conn, err := dialer.DialContext(ctx, network, addr)
+
+		if firstAllowedIP == nil {
+			return nil, ErrBlockedIP
+		}
+
+		// Dial ONLY the first allowed IP directly (never pass hostname to dialer again)
+		// This prevents DNS rebinding - if the first IP is unreachable, we do NOT
+		// fall through to other IPs which could be private/internal addresses
+		dialAddr := net.JoinHostPort(firstAllowedIP.String(), port)
+		conn, err := f.dialer(ctx, network, dialAddr)
 		if err != nil {
-			// Check if it's a DNS-related error from dial
-			if isDNSError(err) {
-				return nil, fmt.Errorf("%w: %v", ErrDNS, err)
+			// Connect error after successful lookup - treat as unreachable, NOT DNS error
+			// If context cancelled, propagate without classification
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
 			}
 			return nil, err
 		}
@@ -501,30 +561,4 @@ func (rl *RateLimiter) Wait(ctx context.Context) error {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-}
-
-// isDNSError checks if the error is a DNS-related error.
-// This matches errors from net.DefaultResolver.LookupIP and net.Dialer.DialContext.
-func isDNSError(err error) bool {
-	if err == nil {
-		return false
-	}
-	errStr := err.Error()
-	errLower := strings.ToLower(errStr)
-	dnsPatterns := []string{
-		"no such host",
-		"nxdomain",
-		"dns",
-		"lookup",
-		"resolve",
-		"unknown host",
-		"name or service not known",
-		"i/o timeout", // dial timeout often indicates DNS issues
-	}
-	for _, p := range dnsPatterns {
-		if strings.Contains(errLower, p) {
-			return true
-		}
-	}
-	return false
 }
