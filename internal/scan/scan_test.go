@@ -1115,3 +1115,261 @@ func (f *countingFetcher) GetFetchCountForProfile(profile fetch.Profile) int {
 	defer f.fetchCountMu.Unlock()
 	return f.fetchCount[string(profile)]
 }
+
+// dnsTemporaryFetcher is a fake fetcher that returns ErrDNSTemporary on first call
+type dnsTemporaryFetcher struct {
+	profiles     []fetch.Profile
+	fetchCount   map[string]int
+	fetchCountMu sync.Mutex
+}
+
+func newDNSTemporaryFetcher(profiles []fetch.Profile) *dnsTemporaryFetcher {
+	return &dnsTemporaryFetcher{
+		profiles:   profiles,
+		fetchCount: make(map[string]int),
+	}
+}
+
+func (f *dnsTemporaryFetcher) FetchAll(ctx context.Context, targetURL string) (map[fetch.Profile]*fetch.FetchResult, error) {
+	return nil, nil
+}
+
+func (f *dnsTemporaryFetcher) Fetch(ctx context.Context, targetURL string, profile fetch.Profile) (*fetch.FetchResult, error) {
+	f.fetchCountMu.Lock()
+	f.fetchCount[string(profile)]++
+	f.fetchCountMu.Unlock()
+
+	// Return ErrDNSTemporary on first call (simulating SERVFAIL)
+	return &fetch.FetchResult{
+		URL:        targetURL,
+		Profile:    profile,
+		Error:      fetch.ErrDNSTemporary,
+		StatusCode: 0,
+	}, fetch.ErrDNSTemporary
+}
+
+func (f *dnsTemporaryFetcher) GetFetchCount() int {
+	f.fetchCountMu.Lock()
+	defer f.fetchCountMu.Unlock()
+	total := 0
+	for _, c := range f.fetchCount {
+		total += c
+	}
+	return total
+}
+
+// TestScanHost_DNSTemporaryEarlyExit tests that when a host returns ErrDNSTemporary,
+// the scanner makes exactly 1 fetch attempt PER HOST (not per profile) and stops early
+// without trying HTTP fallback or other profiles. Verdict should be Unreachable.
+func TestScanHost_DNSTemporaryEarlyExit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping in short mode")
+	}
+
+	profiles := []fetch.Profile{fetch.ProfileBrowser, fetch.ProfileGooglebot}
+	config := newTestConfig()
+	config.Concurrency = 2
+	config.HostTimeout = 5 * time.Second
+	config.Quiet = true
+	config.AllowPrivate = true
+
+	eng := newFakeEngineWithGamblingMatch()
+	defer eng.Close()
+
+	ruleSet := newTestRuleSet()
+
+	fakeFetcher := newDNSTemporaryFetcher(profiles)
+
+	entry := input.InputEntry{
+		Key:  "servfail.example.com",
+		Host: "servfail.example.com",
+		Raw:  "servfail.example.com",
+	}
+
+	ctx := context.Background()
+	result := ScanHost(ctx, entry.Key, entry.Host, fakeFetcher, eng, ruleSet, config.Markers, config)
+
+	// Verify the result is StateUnreachable (not StateDead like NXDOMAIN)
+	if result.Verdict.State != verdict.StateUnreachable {
+		t.Errorf("Expected StateUnreachable for ErrDNSTemporary, got %s", result.Verdict.State)
+	}
+
+	// Verify exactly 1 fetch was made TOTAL (not per profile)
+	// First profile fails with ErrDNSTemporary -> stop immediately, no second profile
+	totalFetches := fakeFetcher.GetFetchCount()
+	if totalFetches != 1 {
+		t.Errorf("Expected 1 total fetch per host for ErrDNSTemporary, got %d", totalFetches)
+	}
+
+	// Verify error is wrapped correctly
+	if result.Verdict.Error == "" {
+		t.Error("Expected error message in verdict")
+	}
+	t.Logf("Result: state=%s, error=%s, fetches=%d", result.Verdict.State, result.Verdict.Error, totalFetches)
+}
+
+// TestScanRun_CancellationNoOutputForInFlight tests that when a run is cancelled,
+// in-flight hosts do NOT produce output lines (so --resume can rescan them).
+// Uses a fake fetcher that blocks until cancelled to simulate in-flight requests.
+func TestScanRun_CancellationNoOutputForInFlight(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping in short mode")
+	}
+
+	profiles := []fetch.Profile{fetch.ProfileBrowser}
+	config := newTestConfig()
+	config.Concurrency = 2
+	config.HostTimeout = 10 * time.Second
+	config.Quiet = true
+	config.AllowPrivate = true
+	// Use only 1 profile to match the blockingFetcher and simplify fetch counting
+	config.Profiles = profiles
+
+	eng := newFakeEngineWithGamblingMatch()
+	defer eng.Close()
+
+	ruleSet := newTestRuleSet()
+
+	// Create a fetcher that blocks until context is cancelled
+	blockingFetcher := &blockingFetcher{
+		profiles:   profiles,
+		fetchCount: make(map[string]int),
+		started:    make(chan struct{}, 5), // buffered to avoid blocking
+		unblock:    make(chan struct{}),
+	}
+
+	// Create multiple entries to ensure some are in-flight when cancelled
+	entries := make([]input.InputEntry, 5)
+	for i := 0; i < 5; i++ {
+		entries[i] = input.InputEntry{
+			Key:  fmt.Sprintf("host-%d.example.com", i),
+			Host: fmt.Sprintf("host-%d.example.com", i),
+			Raw:  fmt.Sprintf("host-%d.example.com", i),
+		}
+	}
+
+	var resultHandlerMu sync.Mutex
+	var results []*Result
+	config.ResultHandler = func(r *Result) error {
+		resultHandlerMu.Lock()
+		results = append(results, r)
+		resultHandlerMu.Unlock()
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// Run in a goroutine
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- Run(ctx, entries, blockingFetcher, eng, ruleSet, config)
+	}()
+
+	// Wait for 2 requests to start (2 concurrent workers)
+	startedCount := 0
+	for startedCount < 2 {
+		select {
+		case <-blockingFetcher.started:
+			startedCount++
+		case err := <-errChan:
+			cancel()
+			t.Fatalf("Run completed before cancellation: %v", err)
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("Timed out waiting for requests to start (got %d)", startedCount)
+		}
+	}
+
+	// Now cancel the context - this should interrupt in-flight requests
+	cancel()
+
+	// Wait for Run to complete
+	select {
+	case err := <-errChan:
+		if err != nil && err != context.DeadlineExceeded && err != context.Canceled {
+			t.Logf("Run returned error (expected due to cancellation): %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not complete after cancellation")
+	}
+
+	resultHandlerMu.Lock()
+	resultCount := len(results)
+	resultHandlerMu.Unlock()
+
+	t.Logf("Completed %d out of 5 hosts before cancellation", resultCount)
+
+	// Verify no results for cancelled in-flight hosts (requirement: cancelled runs don't write output for in-flight hosts)
+	if resultCount != 0 {
+		t.Errorf("Expected 0 results for cancelled in-flight hosts, got %d", resultCount)
+	}
+
+	// Verify fetches were attempted for in-flight hosts.
+	// Each host attempts HTTPS fetch + HTTP fallback fetch = 2 fetches per host.
+	// Due to a race condition in concurrent execution, we may see 3 or 4 total fetches.
+	// The key requirement is that fetches are attempted but no results are produced.
+	totalFetches := blockingFetcher.GetFetchCount()
+	t.Logf("Total fetches: %d, results: %d", totalFetches, resultCount)
+	// At minimum, 2 HTTPS fetches (one per in-flight host) should be attempted.
+	// Maximum is 4 (HTTPS + HTTP fallback for both hosts).
+	if totalFetches < 2 || totalFetches > 4 {
+		t.Errorf("Expected 2-4 fetches for 2 in-flight hosts, got %d", totalFetches)
+	}
+}
+
+// blockingFetcher blocks on Fetch until unblocked or context cancelled
+type blockingFetcher struct {
+	profiles     []fetch.Profile
+	fetchCount   map[string]int
+	fetchCountMu sync.Mutex
+	started      chan struct{}
+	unblock      chan struct{}
+}
+
+func (f *blockingFetcher) FetchAll(ctx context.Context, targetURL string) (map[fetch.Profile]*fetch.FetchResult, error) {
+	return nil, nil
+}
+
+func (f *blockingFetcher) Fetch(ctx context.Context, targetURL string, profile fetch.Profile) (*fetch.FetchResult, error) {
+	f.fetchCountMu.Lock()
+	f.fetchCount[string(profile)]++
+	f.fetchCountMu.Unlock()
+
+	// Signal that this fetch has started
+	select {
+	case f.started <- struct{}{}:
+	default:
+	}
+
+	// Wait for unblock or context cancellation
+	select {
+	case <-f.unblock:
+		// Return success with benign content (no matches)
+		return &fetch.FetchResult{
+			URL:         targetURL,
+			StatusCode:  http.StatusOK,
+			Body:        benignHTML,
+			ContentType: "text/html; charset=utf-8",
+			Profile:     profile,
+			FinalURL:    targetURL,
+			Error:       nil,
+		}, nil
+	case <-ctx.Done():
+		// Context cancelled - return the context error
+		return &fetch.FetchResult{
+			URL:     targetURL,
+			Profile: profile,
+			Error:   ctx.Err(),
+		}, ctx.Err()
+	}
+}
+
+func (f *blockingFetcher) GetFetchCount() int {
+	f.fetchCountMu.Lock()
+	defer f.fetchCountMu.Unlock()
+	total := 0
+	for _, c := range f.fetchCount {
+		total += c
+	}
+	return total
+}

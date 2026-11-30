@@ -61,7 +61,7 @@ type FetcherInterface interface {
 // key is the input entry key (full URL for explicit targets, host otherwise) used for resume deduplication.
 func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, eng engine.Engine, ruleSet *rules.RuleSet, markers *page.MarkerSet, config ScanConfig) *Result {
 	// Try HTTPS first with sequential profile fetching
-	// Stop on terminal error (DNS, blocked IP) - exactly 1 fetch attempt per host for dead hosts
+	// Stop on terminal error (DNS, blocked IP, temporary DNS) - exactly 1 fetch attempt per host for dead/unreachable hosts
 	// Continue on other errors (try next profile)
 	// Try all profiles for cloaking detection unless terminal error
 	targetURL := "https://" + host
@@ -77,8 +77,8 @@ func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, e
 		}
 
 		if err != nil {
-			// Check if it's a terminal error (DNS, blocked IP)
-			if errors.Is(err, fetch.ErrDNS) || errors.Is(err, fetch.ErrBlockedIP) {
+			// Check if it's a terminal error (DNS, blocked IP, temporary DNS)
+			if errors.Is(err, fetch.ErrDNS) || errors.Is(err, fetch.ErrBlockedIP) || errors.Is(err, fetch.ErrDNSTemporary) {
 				terminalError = err
 				break // Stop immediately - no more profiles, no HTTP fallback
 			}
@@ -96,6 +96,8 @@ func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, e
 		pageKind := "dead"
 		if errors.Is(terminalError, fetch.ErrBlockedIP) {
 			pageKind = "sinkholed"
+		} else if errors.Is(terminalError, fetch.ErrDNSTemporary) {
+			pageKind = "unreachable"
 		}
 
 		// Convert fetchResults for verdict
@@ -128,7 +130,7 @@ func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, e
 				fetchResults[profile] = result
 			}
 			if err != nil {
-				if errors.Is(err, fetch.ErrDNS) || errors.Is(err, fetch.ErrBlockedIP) {
+				if errors.Is(err, fetch.ErrDNS) || errors.Is(err, fetch.ErrBlockedIP) || errors.Is(err, fetch.ErrDNSTemporary) {
 					break // Terminal error, stop
 				}
 				continue
@@ -274,6 +276,12 @@ func Run(ctx context.Context, entries []input.InputEntry, fetcher FetcherInterfa
 			defer cancel()
 
 			result := ScanHost(hostCtx, entry.Key, entry.Host, fetcher, eng, ruleSet, config.Markers, config)
+
+			// If the host context was cancelled (explicit cancellation or timeout),
+			// do not produce output for this host (allows --resume to rescan it)
+			if hostCtx.Err() == context.Canceled || hostCtx.Err() == context.DeadlineExceeded {
+				return
+			}
 
 			// Handle result
 			if config.ResultHandler != nil {

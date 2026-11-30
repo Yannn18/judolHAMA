@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -541,12 +542,16 @@ func TestSSRF_DNSTemporary(t *testing.T) {
 }
 
 // TestSSRF_PublicIPThenLoopback tests that resolver returning public IP first then loopback
-// dials the first IP only and cannot reach loopback (DNS rebinding protection)
+// dials ALL allowed IPs in order (each with its own connect timeout).
+// This verifies the new behavior: try all resolved IPs, not just the first.
 func TestSSRF_PublicIPThenLoopback(t *testing.T) {
-	var dialedAddr string
-	// Custom dialer that records what address was dialed
+	var dialedAddrs []string
+	var dialMu sync.Mutex
+	// Custom dialer that records all addresses dialed
 	testDialer := func(ctx context.Context, network, address string) (net.Conn, error) {
-		dialedAddr = address
+		dialMu.Lock()
+		dialedAddrs = append(dialedAddrs, address)
+		dialMu.Unlock()
 		// Try to connect to the address - will fail since it's not a real server
 		dialer := &net.Dialer{Timeout: 1 * time.Second}
 		return dialer.DialContext(ctx, network, address)
@@ -555,8 +560,8 @@ func TestSSRF_PublicIPThenLoopback(t *testing.T) {
 	// Custom resolver that returns a public IP first, then loopback
 	mixedResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
 		return []net.IP{
-			net.ParseIP("8.8.8.8"),    // Public IP (Google DNS)
-			net.ParseIP("127.0.0.1"),  // Loopback - should NOT be dialed
+			net.ParseIP("8.8.8.8"),   // Public IP (Google DNS)
+			net.ParseIP("127.0.0.1"), // Loopback - also allowed because AllowPrivate=true
 		}, nil
 	}
 
@@ -569,21 +574,23 @@ func TestSSRF_PublicIPThenLoopback(t *testing.T) {
 	ctx := context.Background()
 	_, err := f.Fetch(ctx, "http://mixed.example.com/", ProfileBrowser)
 
-	// The dialer should have been called with the public IP (8.8.8.8), not the loopback
-	if dialedAddr == "" {
+	// The dialer should have been called with BOTH IPs in order
+	if len(dialedAddrs) == 0 {
 		t.Fatal("Dialer was not called")
 	}
 
-	// Verify it dialed the public IP, not the loopback
-	if !strings.Contains(dialedAddr, "8.8.8.8") {
-		t.Errorf("Expected dial to 8.8.8.8, got %q", dialedAddr)
-	}
-	if strings.Contains(dialedAddr, "127.0.0.1") {
-		t.Error("Dialer should not have been called with loopback address")
+	// Verify it dialed the public IP first
+	if len(dialedAddrs) < 1 || !strings.Contains(dialedAddrs[0], "8.8.8.8") {
+		t.Errorf("Expected first dial to 8.8.8.8, got %q", dialedAddrs)
 	}
 
-	// The fetch will fail because 8.8.8.8:80 isn't an HTTP server, but that's expected
-	// The important thing is that it tried the correct IP
+	// Verify it then dialed the loopback (second allowed IP)
+	if len(dialedAddrs) < 2 || !strings.Contains(dialedAddrs[1], "127.0.0.1") {
+		t.Errorf("Expected second dial to 127.0.0.1, got %q", dialedAddrs)
+	}
+
+	// The fetch will fail because neither IP is an HTTP server, but that's expected
+	// The important thing is that it tried ALL allowed IPs in order
 	if err == nil {
 		t.Log("Fetch succeeded (unexpected but not an error for this test)")
 	} else {
@@ -664,10 +671,10 @@ func TestSSRF_ConnectErrorNotDNS(t *testing.T) {
 	failingDialer := func(ctx context.Context, network, address string) (net.Conn, error) {
 		dialedAddr = address
 		return nil, &net.OpError{
-			Op:  "dial",
-			Net: network,
+			Op:   "dial",
+			Net:  network,
 			Addr: &net.TCPAddr{IP: net.ParseIP("8.8.8.8"), Port: 80},
-			Err: errors.New("connection refused"),
+			Err:  errors.New("connection refused"),
 		}
 	}
 

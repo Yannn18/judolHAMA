@@ -175,6 +175,12 @@ func DetermineVerdict(
 			v.Error = errStr
 
 			// Classify error type
+			// Check for temporary DNS errors first (SERVFAIL, timeout, etc.) -> Unreachable
+			if isTempDNSErr(errStr) {
+				v.State = StateUnreachable
+				return v
+			}
+			// Check for permanent DNS errors (NXDOMAIN, etc.) -> Dead
 			if isDNSErr(errStr) {
 				v.State = StateDead
 				return v
@@ -382,6 +388,23 @@ func isSinkholeErr(err string) bool {
 		"pbl",
 	}
 	for _, p := range sinkholePatterns {
+		if strings.Contains(errLower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTempDNSErr checks if the error is a temporary DNS error (SERVFAIL, timeout, etc.).
+func isTempDNSErr(err string) bool {
+	errLower := strings.ToLower(err)
+	tempPatterns := []string{
+		"temporary",
+		"servfail",
+		"try again",
+		"retry",
+	}
+	for _, p := range tempPatterns {
 		if strings.Contains(errLower, p) {
 			return true
 		}

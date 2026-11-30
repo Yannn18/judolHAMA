@@ -165,12 +165,12 @@ func NewFetcher(config FetcherConfig) *Fetcher {
 	}
 
 	transport := &http.Transport{
-		Proxy:               nil, // No env proxy - prevent proxy bypass
-		DialContext:         dialer, // Will be replaced with ssrfGuardedDialer
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        100,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
+		Proxy:                 nil,    // No env proxy - prevent proxy bypass
+		DialContext:           dialer, // Will be replaced with ssrfGuardedDialer
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
@@ -217,8 +217,9 @@ func NewFetcher(config FetcherConfig) *Fetcher {
 }
 
 // ssrfGuardedDialer returns a dial function that resolves the host, checks all IPs,
-// and dials the FIRST allowed IP directly to prevent DNS rebinding.
-// If the first allowed IP fails to connect, it does NOT fall through to other IPs.
+// and dials allowed IPs in order (each with its own connect timeout) to prevent DNS rebinding.
+// If an IP is blocked, the entire host is rejected. If all allowed IPs fail to connect,
+// the last error is returned.
 func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
@@ -259,33 +260,35 @@ func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool)
 			}
 		}
 
-		// Find the FIRST allowed IP (not blocked)
-		var firstAllowedIP net.IP
+		// All IPs are allowed. Try each allowed IP in order with its own connect timeout.
+		// This prevents DNS rebinding by never passing hostname to dialer,
+		// but allows failover to other resolved IPs if the first fails.
+		// Each IP gets the dialer's full timeout (e.g., 10s) independently.
+		var lastErr error
 		for _, ip := range ips {
-			if !f.isBlockedIP(ip, allowPrivate, blockIPs) {
-				firstAllowedIP = ip
-				break
+			dialAddr := net.JoinHostPort(ip.String(), port)
+
+			conn, err := f.dialer(ctx, network, dialAddr)
+			if err == nil {
+				return conn, nil
 			}
-		}
 
-		if firstAllowedIP == nil {
-			return nil, ErrBlockedIP
-		}
-
-		// Dial ONLY the first allowed IP directly (never pass hostname to dialer again)
-		// This prevents DNS rebinding - if the first IP is unreachable, we do NOT
-		// fall through to other IPs which could be private/internal addresses
-		dialAddr := net.JoinHostPort(firstAllowedIP.String(), port)
-		conn, err := f.dialer(ctx, network, dialAddr)
-		if err != nil {
 			// Connect error after successful lookup - treat as unreachable, NOT DNS error
-			// If context cancelled, propagate without classification
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			lastErr = err
+
+			// Only stop if the OUTER context was explicitly cancelled.
+			// Do NOT stop on dialer timeout (context.DeadlineExceeded) - that's per-IP.
+			if errors.Is(err, context.Canceled) {
 				return nil, err
 			}
-			return nil, err
+			// Continue to next IP
 		}
-		return conn, nil
+
+		// All allowed IPs failed to connect
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, ErrBlockedIP // Should not happen if we have allowed IPs
 	}
 }
 
