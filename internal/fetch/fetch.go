@@ -230,6 +230,10 @@ func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool)
 		// Resolve the host to IPs using injected resolver
 		ips, err := f.resolver(ctx, "ip", host)
 		if err != nil {
+			// Check context cancellation FIRST - must propagate unwrapped
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			// Classify DNS error using errors.As
 			var dnsErr *net.DNSError
 			if errors.As(err, &dnsErr) {
@@ -243,10 +247,6 @@ func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool)
 				}
 				// Other DNS errors treated as temporary
 				return nil, fmt.Errorf("%w: %v", ErrDNSTemporary, err)
-			}
-			// Context cancelled - propagate without classification
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
 			}
 			// Other errors (e.g., network unreachable) treated as temporary
 			return nil, fmt.Errorf("%w: %v", ErrDNSTemporary, err)
@@ -271,6 +271,11 @@ func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool)
 			conn, err := f.dialer(ctx, network, dialAddr)
 			if err == nil {
 				return conn, nil
+			}
+
+			// Check context cancellation FIRST in dial loop too
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 
 			// Connect error after successful lookup - treat as unreachable, NOT DNS error
