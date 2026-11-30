@@ -23,6 +23,16 @@ test-race:
 test-race-iter:
 	go test -tags noyara -race -timeout 60s -count=20 ./...
 
+# Run real engine smoke test (requires INFOKOM rules via 'make fetch-rules')
+# This target FAILS if rules are not available, instead of skipping
+test-real:
+	@if [ ! -d "rules/combined" ]; then \
+		echo "ERROR: INFOKOM rules not found at rules/combined"; \
+		echo "Run 'make fetch-rules' to fetch them first"; \
+		exit 1; \
+	fi
+	go test -v -run "TestRealEngineSmokeTest" ./internal/engine/
+
 # Format code
 fmt:
 	gofmt -w .

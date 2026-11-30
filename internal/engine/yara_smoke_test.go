@@ -4,13 +4,22 @@
 package engine
 
 import (
+	"os"
 	"testing"
 )
 
 // TestRealEngineSmokeTest is a real-engine smoke test that verifies the YARA engine
 // correctly matches gambling content and doesn't match benign content.
-// This test requires the classic YARA library (libyara >= 4.3) to be installed.
+// This test requires the classic YARA library (libyara >= 4.3) to be installed
+// and the INFOKOM rules to be fetched via: run scripts/fetch-rules.sh
 func TestRealEngineSmokeTest(t *testing.T) {
+	// Skip if rules/combined is not available (not fetched yet)
+	// This test requires the real INFOKOM rules from https://github.com/INFOKOM-KI/yara-scan-judol
+	// Run: make fetch-rules  OR  ./scripts/fetch-rules.sh
+	if _, err := os.Stat("../../rules/combined"); os.IsNotExist(err) {
+		t.Skip("Skipping real engine smoke test: INFOKOM rules not found at ../../rules/combined. Run 'make fetch-rules' or './scripts/fetch-rules.sh' to fetch them.")
+	}
+
 	// Create a synthetic gambling page that should match keyword rules
 	gamblingPage := []byte(`<!DOCTYPE html>
 <html>

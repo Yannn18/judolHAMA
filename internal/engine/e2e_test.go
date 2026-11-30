@@ -75,15 +75,16 @@ func TestEndToEndScan(t *testing.T) {
 	t.Logf("Gambling server: %s", gamblingHost)
 	t.Logf("Benign server: %s", benignHost)
 
-	// Load rules
-	ruleSet, err := rules.Load([]string{"../../rules/combined"})
+	// Load rules from committed synthetic fixtures in testdata/rules
+	// This ensures the test is deterministic and requires no network/fetched rules
+	ruleSet, err := rules.Load([]string{"../../testdata/rules"})
 	if err != nil {
 		t.Fatalf("Failed to load rules: %v", err)
 	}
 	t.Logf("Loaded %d rules from %d source files", ruleSet.Count(), len(ruleSet.SourceFiles))
 
 	// Create engine
-	eng, err := New([]string{"../../rules/combined"})
+	eng, err := New([]string{"../../testdata/rules"})
 	if err != nil {
 		t.Fatalf("Failed to create engine: %v", err)
 	}
