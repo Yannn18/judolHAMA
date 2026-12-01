@@ -1,6 +1,8 @@
 package verdict
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -75,6 +77,12 @@ func ClassifyError(err error) ErrKind {
 	if errors.Is(err, fetch.ErrNonTextContent) {
 		return ErrKindNonText
 	}
+	if errors.Is(err, fetch.ErrTooManyRedirects) {
+		return ErrKindConnection
+	}
+	if errors.Is(err, fetch.ErrMaxBodyExceeded) {
+		return ErrKindConnection
+	}
 	// Check for DNS errors via errors.As
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
@@ -104,8 +112,24 @@ func ClassifyError(err error) ErrKind {
 	if errors.As(err, &sysErr) {
 		return ErrKindConnection
 	}
-	// Default to connection error for any other network error
-	return ErrKindConnection
+	// Check for TLS certificate verification errors
+	var tlsErr *tls.CertificateVerificationError
+	if errors.As(err, &tlsErr) {
+		return ErrKindConnection
+	}
+	// Check for net.Error with Timeout() (covers dial timeouts, etc.)
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return ErrKindConnection
+		}
+	}
+	// Check for context.DeadlineExceeded (context timeout)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrKindConnection
+	}
+	// Default to unknown for any other error (not a recognized network error type)
+	return ErrKindUnknown
 }
 
 // IsPositive returns true if the verdict indicates a positive detection.

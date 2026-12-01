@@ -1,8 +1,14 @@
 package verdict
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"net/url"
 	"os"
 	"syscall"
 	"testing"
@@ -166,6 +172,118 @@ func TestDetermineVerdictTable(t *testing.T) {
 			pageKind:     "clean",
 			config:       defaultConfig,
 			wantState:    StateEmpty,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+		},
+		{
+			name: "unreachable_context_deadline_exceeded",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": makeFetchResult("", &DeadlineExceededError{}),
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+		},
+		{
+			name: "unreachable_url_error_ecosnrefused",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": makeFetchResult("", &URLConnRefusedError{}),
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+		},
+		{
+			name: "unreachable_io_unexpected_eof",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": makeFetchResult("", &UnexpectedEOFError{}),
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+		},
+		{
+			name: "unreachable_tls_handshake_error",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": makeFetchResult("", &TLSHandshakeError{}),
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+		},
+		{
+			name: "unreachable_too_many_redirects",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": makeFetchResult("", &TooManyRedirectsError{}),
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+		},
+		{
+			name: "unreachable_max_body_exceeded",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": makeFetchResult("", &MaxBodyExceededError{}),
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+		},
+		{
+			name: "unreachable_unknown_error_does_not_fallthrough_to_content_analysis",
+			// This test verifies that ErrKindUnknown returns early and does NOT
+			// fall through to empty body or page kind analysis.
+			// If the default case in DetermineVerdict didn't return early,
+			// this would incorrectly return StateEmpty (body is empty) or StateClean (pageKind=clean).
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": makeFetchResult("", &UnknownError{}),
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+		},
+		{
+			name: "unreachable_unknown_error_with_body_does_not_fallthrough_to_page_kind",
+			// This test verifies that ErrKindUnknown with a non-empty body returns early
+			// and does NOT fall through to page kind analysis.
+			// If the default case in DetermineVerdict didn't return early,
+			// this would incorrectly return StateClean (pageKind=clean with body content).
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": makeFetchResult("<html>some content</html>", &UnknownError{}),
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
 			wantScore:    0,
 			wantMaxScore: 0,
 			wantCloaking: false,
@@ -607,6 +725,69 @@ func (e *SinkholeError) Error() string { return "blocked IP address" }
 
 func (e *SinkholeError) Unwrap() error { return fetch.ErrBlockedIP }
 
+// DeadlineExceededError wraps context.DeadlineExceeded
+type DeadlineExceededError struct{}
+
+func (e *DeadlineExceededError) Error() string { return "context deadline exceeded" }
+
+func (e *DeadlineExceededError) Unwrap() error { return context.DeadlineExceeded }
+
+// URLConnRefusedError wraps a *url.Error with ECONNREFUSED
+type URLConnRefusedError struct{}
+
+func (e *URLConnRefusedError) Error() string {
+	return "Get \"http://example.com\": dial tcp 1.2.3.4:80: connect: connection refused"
+}
+
+func (e *URLConnRefusedError) Unwrap() error {
+	return &url.Error{
+		Op:  "Get",
+		URL: "http://example.com",
+		Err: &net.OpError{Op: "dial", Net: "tcp", Addr: nil, Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}},
+	}
+}
+
+// UnexpectedEOFError wraps io.ErrUnexpectedEOF
+type UnexpectedEOFError struct{}
+
+func (e *UnexpectedEOFError) Error() string { return "unexpected EOF" }
+
+func (e *UnexpectedEOFError) Unwrap() error { return io.ErrUnexpectedEOF }
+
+// TLSHandshakeError wraps a tls.AlertError (handshake failure)
+type TLSHandshakeError struct{}
+
+func (e *TLSHandshakeError) Error() string { return "tls: handshake failure" }
+
+func (e *TLSHandshakeError) Unwrap() error {
+	return &tls.CertificateVerificationError{
+		UnverifiedCertificates: []*x509.Certificate{{}},
+		Err:                    x509.UnknownAuthorityError{},
+	}
+}
+
+// TooManyRedirectsError wraps fetch.ErrTooManyRedirects
+type TooManyRedirectsError struct{}
+
+func (e *TooManyRedirectsError) Error() string { return "too many redirects" }
+
+func (e *TooManyRedirectsError) Unwrap() error { return fetch.ErrTooManyRedirects }
+
+// MaxBodyExceededError wraps fetch.ErrMaxBodyExceeded
+type MaxBodyExceededError struct{}
+
+func (e *MaxBodyExceededError) Error() string { return "max body size exceeded" }
+
+func (e *MaxBodyExceededError) Unwrap() error { return fetch.ErrMaxBodyExceeded }
+
+// UnknownError wraps a plain error that doesn't match any known error type.
+// This simulates an ErrKindUnknown classification.
+type UnknownError struct{}
+
+func (e *UnknownError) Error() string { return "some unknown error" }
+
+func (e *UnknownError) Unwrap() error { return errors.New("some unknown error") }
+
 // TestDetectCloaking tests the detectCloaking function directly.
 func TestDetectCloaking(t *testing.T) {
 	tests := []struct {
@@ -718,4 +899,246 @@ func TestDetermineVerdict_CloakingPromotionDependsOnDetectCloaking(t *testing.T)
 	// the verdict would be StateSuspected (score 70 >= minScore 60 but < confirmScore 80).
 	// The scan_test.go TestScanRun_GooglebotOnlyCloaking "cloaking_disabled_stays_suspected" case
 	// verifies this integration behavior.
+}
+
+// testTimeoutError implements net.Error with Timeout() = true for testing.
+type testTimeoutError struct{}
+
+func (testTimeoutError) Error() string   { return "test timeout" }
+func (testTimeoutError) Timeout() bool   { return true }
+func (testTimeoutError) Temporary() bool { return true }
+
+// TestClassifyError tests the ClassifyError function with various real error types.
+// This ensures error classification works correctly using errors.Is/errors.As
+// instead of string matching.
+func TestClassifyError(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		wantKind  ErrKind
+		wantState VerdictState // expected verdict state for this error kind
+	}{
+		{
+			name:      "ErrDNS sentinel",
+			err:       fetch.ErrDNS,
+			wantKind:  ErrKindDNS,
+			wantState: StateDead,
+		},
+		{
+			name:      "ErrDNSTemporary sentinel",
+			err:       fetch.ErrDNSTemporary,
+			wantKind:  ErrKindDNSTemporary,
+			wantState: StateUnreachable,
+		},
+		{
+			name:      "ErrBlockedIP sentinel",
+			err:       fetch.ErrBlockedIP,
+			wantKind:  ErrKindBlockedIP,
+			wantState: StateSinkholed,
+		},
+		{
+			name:      "ErrNonTextContent sentinel",
+			err:       fetch.ErrNonTextContent,
+			wantKind:  ErrKindNonText,
+			wantState: StateNonText,
+		},
+		{
+			name: "net.DNSError IsNotFound (NXDOMAIN)",
+			err: &net.DNSError{
+				Err:         "no such host",
+				Name:        "example.com",
+				Server:      "8.8.8.8",
+				IsTimeout:   false,
+				IsTemporary: false,
+				IsNotFound:  true,
+			},
+			wantKind:  ErrKindDNS,
+			wantState: StateDead,
+		},
+		{
+			name: "net.DNSError IsTemporary (SERVFAIL)",
+			err: &net.DNSError{
+				Err:         "SERVFAIL",
+				Name:        "example.com",
+				Server:      "8.8.8.8",
+				IsTimeout:   false,
+				IsTemporary: true,
+				IsNotFound:  false,
+			},
+			wantKind:  ErrKindDNSTemporary,
+			wantState: StateUnreachable,
+		},
+		{
+			name: "net.DNSError IsTimeout (timeout)",
+			err: &net.DNSError{
+				Err:         "i/o timeout",
+				Name:        "example.com",
+				Server:      "8.8.8.8",
+				IsTimeout:   true,
+				IsTemporary: true,
+				IsNotFound:  false,
+			},
+			wantKind:  ErrKindDNSTemporary,
+			wantState: StateUnreachable,
+		},
+		{
+			name: "net.DNSError other (not IsNotFound, not IsTemporary)",
+			err: &net.DNSError{
+				Err:         "REFUSED",
+				Name:        "example.com",
+				Server:      "8.8.8.8",
+				IsTimeout:   false,
+				IsTemporary: false,
+				IsNotFound:  false,
+			},
+			wantKind:  ErrKindDNSTemporary, // other DNS errors treated as temporary
+			wantState: StateUnreachable,
+		},
+		{
+			name: "net.OpError wrapping ECONNREFUSED",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Addr: &net.TCPAddr{
+					IP:   net.ParseIP("1.2.3.4"),
+					Port: 80,
+				},
+				Err: &os.SyscallError{
+					Syscall: "connect",
+					Err:     syscall.ECONNREFUSED,
+				},
+			},
+			wantKind:  ErrKindConnection,
+			wantState: StateUnreachable,
+		},
+		{
+			name: "net.OpError wrapping ECONNRESET",
+			err: &net.OpError{
+				Op:  "read",
+				Net: "tcp",
+				Addr: &net.TCPAddr{
+					IP:   net.ParseIP("1.2.3.4"),
+					Port: 80,
+				},
+				Err: &os.SyscallError{
+					Syscall: "read",
+					Err:     syscall.ECONNRESET,
+				},
+			},
+			wantKind:  ErrKindConnection,
+			wantState: StateUnreachable,
+		},
+		{
+			name: "context.DeadlineExceeded (dial timeout) wrapped in net.OpError",
+			err: &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Addr: &net.TCPAddr{
+					IP:   net.ParseIP("1.2.3.4"),
+					Port: 80,
+				},
+				Err: context.DeadlineExceeded,
+			},
+			wantKind:  ErrKindConnection, // OpError.Timeout() returns true
+			wantState: StateUnreachable,
+		},
+		{
+			name: "tls/x509 certificate error",
+			err: &tls.CertificateVerificationError{
+				UnverifiedCertificates: []*x509.Certificate{{}},
+				Err:                    x509.UnknownAuthorityError{},
+			},
+			wantKind:  ErrKindConnection, // TLS errors are connection errors
+			wantState: StateUnreachable,
+		},
+		{
+			name:      "fetch.ErrTooManyRedirects sentinel",
+			err:       fetch.ErrTooManyRedirects,
+			wantKind:  ErrKindConnection,
+			wantState: StateUnreachable,
+		},
+		{
+			name:      "fetch.ErrMaxBodyExceeded sentinel",
+			err:       fetch.ErrMaxBodyExceeded,
+			wantKind:  ErrKindConnection,
+			wantState: StateUnreachable,
+		},
+		{
+			name:      "context.DeadlineExceeded (plain)",
+			err:       context.DeadlineExceeded,
+			wantKind:  ErrKindConnection, // Context deadline exceeded is a timeout
+			wantState: StateUnreachable,
+		},
+		{
+			name:      "net.Error with Timeout()=true (custom)",
+			err:       &testTimeoutError{},
+			wantKind:  ErrKindConnection, // net.Error with Timeout() is connection error
+			wantState: StateUnreachable,
+		},
+		{
+			name:      "wrapped chain: fmt.Errorf(\"%w\", fetch.ErrDNS)",
+			err:       fmt.Errorf("fetch failed: %w", fetch.ErrDNS),
+			wantKind:  ErrKindDNS,
+			wantState: StateDead,
+		},
+		{
+			name:      "wrapped chain: fmt.Errorf(\"%w\", fetch.ErrDNSTemporary)",
+			err:       fmt.Errorf("lookup failed: %w", fetch.ErrDNSTemporary),
+			wantKind:  ErrKindDNSTemporary,
+			wantState: StateUnreachable,
+		},
+		{
+			name:      "wrapped chain: fmt.Errorf(\"%w\", fetch.ErrBlockedIP)",
+			err:       fmt.Errorf("blocked: %w", fetch.ErrBlockedIP),
+			wantKind:  ErrKindBlockedIP,
+			wantState: StateSinkholed,
+		},
+		{
+			name:      "plain errors.New(\"dns lookup failed\") - NOT classified as DNS",
+			err:       errors.New("dns lookup failed"),
+			wantKind:  ErrKindUnknown,   // Not a real DNS error, no sentinel, no *net.DNSError
+			wantState: StateUnreachable, // Unknown -> unreachable, error text kept in output
+		},
+		{
+			name:      "plain errors.New(\"connection refused\") - NOT classified as connection",
+			err:       errors.New("connection refused"),
+			wantKind:  ErrKindUnknown,   // Not a real connection error (no *net.OpError)
+			wantState: StateUnreachable, // Unknown -> unreachable, error text kept in output
+		},
+		{
+			name:      "nil error",
+			err:       nil,
+			wantKind:  ErrKindUnknown,
+			wantState: StateUnreachable, // nil shouldn't happen but handled
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotKind := ClassifyError(tt.err)
+			if gotKind != tt.wantKind {
+				t.Errorf("ClassifyError() = %v, want %v", gotKind, tt.wantKind)
+			}
+
+			// Also verify the verdict state mapping
+			var gotState VerdictState
+			switch gotKind {
+			case ErrKindDNS:
+				gotState = StateDead
+			case ErrKindDNSTemporary:
+				gotState = StateUnreachable
+			case ErrKindConnection:
+				gotState = StateUnreachable
+			case ErrKindSinkhole, ErrKindBlockedIP:
+				gotState = StateSinkholed
+			case ErrKindNonText:
+				gotState = StateNonText
+			default:
+				gotState = StateUnreachable
+			}
+			if gotState != tt.wantState {
+				t.Errorf("Verdict state for %v = %v, want %v", gotKind, gotState, tt.wantState)
+			}
+		})
+	}
 }
