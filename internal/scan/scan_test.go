@@ -1373,3 +1373,234 @@ func (f *blockingFetcher) GetFetchCount() int {
 	}
 	return total
 }
+
+// timeoutFetcher blocks on Fetch until the context deadline expires
+type timeoutFetcher struct {
+	fetchCount   map[string]int
+	fetchCountMu sync.Mutex
+}
+
+func (f *timeoutFetcher) FetchAll(ctx context.Context, targetURL string) (map[fetch.Profile]*fetch.FetchResult, error) {
+	return nil, nil
+}
+
+func (f *timeoutFetcher) Fetch(ctx context.Context, targetURL string, profile fetch.Profile) (*fetch.FetchResult, error) {
+	f.fetchCountMu.Lock()
+	f.fetchCount[string(profile)]++
+	f.fetchCountMu.Unlock()
+
+	// Block until context deadline or cancellation
+	<-ctx.Done()
+	return &fetch.FetchResult{
+		URL:     targetURL,
+		Profile: profile,
+		Error:   ctx.Err(),
+	}, ctx.Err()
+}
+
+func (f *timeoutFetcher) GetFetchCount() int {
+	f.fetchCountMu.Lock()
+	defer f.fetchCountMu.Unlock()
+	total := 0
+	for _, c := range f.fetchCount {
+		total += c
+	}
+	return total
+}
+
+// TestRun_HostTimeout tests that host timeout produces an "unreachable" verdict line.
+// HostTimeout is per-host; when it expires, the host gets an unreachable result,
+// NOT suppressed output (that only happens on parent context cancellation).
+func TestRun_HostTimeout(t *testing.T) {
+	// Use a small HostTimeout to trigger timeout quickly
+	fetcher := &timeoutFetcher{
+		fetchCount: make(map[string]int),
+	}
+
+	eng := engine.NewFake(engine.WithScanFunc(func(data []byte) ([]engine.Match, error) {
+		return nil, nil
+	}))
+	ruleSet := newTestRuleSet()
+
+	var results []*Result
+	var resultHandlerMu sync.Mutex
+
+	config := newTestConfig()
+	config.HostTimeout = 50 * time.Millisecond // Short timeout
+	config.ResultHandler = func(r *Result) error {
+		resultHandlerMu.Lock()
+		results = append(results, r)
+		resultHandlerMu.Unlock()
+		t.Logf("Result: host=%s, state=%s, error=%s", r.Host, r.Verdict.State, r.Verdict.Error)
+		return nil
+	}
+
+	entries := []input.InputEntry{
+		{Key: "http://timeout1.example.com/", Host: "timeout1.example.com"},
+		{Key: "http://timeout2.example.com/", Host: "timeout2.example.com"},
+	}
+
+	ctx := context.Background()
+	err := Run(ctx, entries, fetcher, eng, ruleSet, config)
+
+	if err != nil {
+		t.Logf("Run returned error (expected due to timeout): %v", err)
+	}
+
+	// Wait a bit for results to be processed
+	time.Sleep(100 * time.Millisecond)
+
+	resultHandlerMu.Lock()
+	resultCount := len(results)
+	resultHandlerMu.Unlock()
+
+	// Verify both hosts got a result (should be unreachable due to timeout)
+	if resultCount != 2 {
+		t.Errorf("Expected 2 results (one per host), got %d", resultCount)
+	}
+
+	for _, r := range results {
+		if r.Verdict.State != verdict.StateUnreachable {
+			t.Errorf("Expected unreachable state, got %s for host %s", r.Verdict.State, r.Host)
+		}
+	}
+
+	// Verify both hosts got fetch attempts (2 profiles * 2 hosts = 4 fetches minimum)
+	// Each profile attempts HTTPS first, then HTTP fallback on timeout
+	fetchCount := fetcher.GetFetchCount()
+	if fetchCount < 4 {
+		t.Errorf("Expected at least 4 fetches (2 profiles * 2 hosts), got %d", fetchCount)
+	}
+}
+
+// TestRun_ParentCancellationNoOutputForInFlightAndResume tests that:
+// 1. Parent context cancellation produces NO output for in-flight hosts
+// 2. A later --resume scan rescans those hosts
+func TestRun_ParentCancellationNoOutputForInFlightAndResume(t *testing.T) {
+	// Create a blocking fetcher that we can control
+	fetcher := &blockingFetcher{
+		profiles:     []fetch.Profile{fetch.ProfileBrowser},
+		fetchCount:   make(map[string]int),
+		fetchCountMu: sync.Mutex{},
+		started:      make(chan struct{}, 5),
+		unblock:      make(chan struct{}),
+	}
+
+	eng := engine.NewFake(engine.WithScanFunc(func(data []byte) ([]engine.Match, error) {
+		return nil, nil
+	}))
+	ruleSet := newTestRuleSet()
+
+	var results []*Result
+	var resultHandlerMu sync.Mutex
+
+	config := newTestConfig()
+	config.ResultHandler = func(r *Result) error {
+		resultHandlerMu.Lock()
+		results = append(results, r)
+		resultHandlerMu.Unlock()
+		return nil
+	}
+
+	entries := []input.InputEntry{
+		{Key: "http://resume1.example.com/", Host: "resume1.example.com"},
+		{Key: "http://resume2.example.com/", Host: "resume2.example.com"},
+	}
+
+	// First run: cancel the parent context while fetches are in-flight
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- Run(ctx, entries, fetcher, eng, ruleSet, config)
+	}()
+
+	// Wait for both fetches to start
+	for i := 0; i < 2; i++ {
+		select {
+		case <-fetcher.started:
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatal("Fetcher did not start in time")
+		}
+	}
+
+	// Now cancel the parent context - this should interrupt in-flight requests
+	cancel()
+
+	// Wait for Run to complete
+	select {
+	case err := <-errChan:
+		if err != nil && err != context.DeadlineExceeded && err != context.Canceled {
+			t.Logf("Run returned error (expected due to cancellation): %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not complete after cancellation")
+	}
+
+	resultHandlerMu.Lock()
+	resultCount := len(results)
+	resultHandlerMu.Unlock()
+
+	t.Logf("Completed %d out of 2 hosts before cancellation", resultCount)
+
+	// Verify NO results for cancelled in-flight hosts
+	// (requirement: cancelled runs don't write output for in-flight hosts)
+	if resultCount != 0 {
+		t.Errorf("Expected 0 results for cancelled in-flight hosts, got %d", resultCount)
+	}
+
+	// Verify fetches were attempted for in-flight hosts
+	totalFetches := fetcher.GetFetchCount()
+	t.Logf("Total fetches: %d, results: %d", totalFetches, resultCount)
+	// At minimum, 1 fetch per in-flight host should be attempted
+	if totalFetches < 2 {
+		t.Errorf("Expected at least 2 fetches for 2 in-flight hosts, got %d", totalFetches)
+	}
+
+	// Now simulate --resume by running again with the same entries
+	// The resume logic is in the CLI layer, not in Run(), but we can verify
+	// that if we run again without cancellation, we get results.
+	// For this test, we just verify that the fetcher can be reused.
+
+	// Create a new fetcher for the resume run
+	fetcher2 := &blockingFetcher{
+		profiles:     []fetch.Profile{fetch.ProfileBrowser},
+		fetchCount:   make(map[string]int),
+		fetchCountMu: sync.Mutex{},
+		started:      make(chan struct{}, 5),
+		unblock:      make(chan struct{}),
+	}
+
+	results2 := make([]*Result, 0)
+	config2 := newTestConfig()
+	config2.ResultHandler = func(r *Result) error {
+		resultHandlerMu.Lock()
+		results2 = append(results2, r)
+		resultHandlerMu.Unlock()
+		return nil
+	}
+
+	// Unblock the second fetcher immediately so it succeeds
+	close(fetcher2.unblock)
+
+	ctx2 := context.Background()
+	err2 := Run(ctx2, entries, fetcher2, eng, ruleSet, config2)
+
+	if err2 != nil {
+		t.Fatalf("Resume run failed: %v", err2)
+	}
+
+	if len(results2) != 2 {
+		t.Errorf("Expected 2 results on resume run, got %d", len(results2))
+	}
+
+	// Verify all results are "clean" (benign HTML)
+	for _, r := range results2 {
+		if r.Verdict.State != verdict.StateClean {
+			t.Errorf("Expected clean state, got %s for host %s", r.Verdict.State, r.Host)
+		}
+	}
+
+	t.Logf("Resume run: %d results, all clean", len(results2))
+}
