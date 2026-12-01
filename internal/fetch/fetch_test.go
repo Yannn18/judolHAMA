@@ -541,7 +541,7 @@ func TestSSRF_DNSTemporary(t *testing.T) {
 	}
 }
 
-// TestSSRF_PublicIPThenLoopback tests that resolver returning public IP first then loopback
+// TestSSRF_PublicIPThenLoopback tests that resolver returning two public IPs
 // dials ALL allowed IPs in order (each with its own connect timeout).
 // This verifies the new behavior: try all resolved IPs, not just the first.
 // Also tests that if the first IP succeeds, the second is NEVER dialed (no DNS rebinding).
@@ -554,23 +554,26 @@ func TestSSRF_PublicIPThenLoopback(t *testing.T) {
 			dialMu.Lock()
 			dialedAddrs = append(dialedAddrs, address)
 			dialMu.Unlock()
-			// Try to connect - will fail since it's not a real server
-			dialer := &net.Dialer{Timeout: 1 * time.Second}
-			return dialer.DialContext(ctx, network, address)
+			// Fake failing dialer - no real network call
+			return nil, &net.OpError{
+				Op:  "dial",
+				Net: network,
+				Err: errors.New("connection refused"),
+			}
 		}
 
-		// Custom resolver that returns a public IP first, then loopback
+		// Custom resolver that returns TWO PUBLIC IPs (no loopback)
 		mixedResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
 			return []net.IP{
-				net.ParseIP("8.8.8.8"),   // Public IP (Google DNS)
-				net.ParseIP("127.0.0.1"), // Loopback - also allowed because AllowPrivate=true
+				net.ParseIP("8.8.8.8"), // Public IP 1
+				net.ParseIP("1.1.1.1"), // Public IP 2
 			}, nil
 		}
 
 		config := DefaultFetcherConfig()
 		config.Resolver = mixedResolver
 		config.Dialer = testDialer
-		config.AllowPrivate = true
+		config.AllowPrivate = false
 		f := NewFetcher(config)
 
 		ctx := context.Background()
@@ -581,28 +584,25 @@ func TestSSRF_PublicIPThenLoopback(t *testing.T) {
 			t.Fatal("Dialer was not called")
 		}
 
-		// Verify it dialed the public IP first
+		// Verify it dialed the first public IP
 		if len(dialedAddrs) < 1 || !strings.Contains(dialedAddrs[0], "8.8.8.8") {
 			t.Errorf("Expected first dial to 8.8.8.8, got %q", dialedAddrs)
 		}
 
-		// Verify it then dialed the loopback (second allowed IP)
-		if len(dialedAddrs) < 2 || !strings.Contains(dialedAddrs[1], "127.0.0.1") {
-			t.Errorf("Expected second dial to 127.0.0.1, got %q", dialedAddrs)
+		// Verify it then dialed the second public IP
+		if len(dialedAddrs) < 2 || !strings.Contains(dialedAddrs[1], "1.1.1.1") {
+			t.Errorf("Expected second dial to 1.1.1.1, got %q", dialedAddrs)
 		}
 
-		// The fetch will fail because neither IP is an HTTP server
 		if err == nil {
-			t.Log("Fetch succeeded (unexpected but not an error for this test)")
-		} else {
-			t.Logf("Fetch failed as expected: %v", err)
+			t.Fatal("Expected error, got nil")
 		}
 	})
 
 	t.Run("first_succeeds_second_never_dialed", func(t *testing.T) {
 		var dialedAddrs []string
 		var dialMu sync.Mutex
-		// Custom dialer that SUCCEEDS on first call (public IP) and records all dials
+		// Custom dialer that SUCCEEDS on first call using net.Pipe
 		callCount := 0
 		testDialer := func(ctx context.Context, network, address string) (net.Conn, error) {
 			dialMu.Lock()
@@ -611,71 +611,57 @@ func TestSSRF_PublicIPThenLoopback(t *testing.T) {
 			dialMu.Unlock()
 
 			if callCount == 1 {
-				// First call (to 8.8.8.8) - return a fake successful connection
-				// We can't easily create a real net.Conn, so we return an error
-				// but the key is: if it didn't error, it would return success
-				// For this test, we just verify the second is never called
-				return nil, &net.OpError{
-					Op:  "dial",
-					Net: network,
-					Err: errors.New("connection refused"), // First IP fails
-				}
+				// First call succeeds - return one end of a net.Pipe
+				conn1, conn2 := net.Pipe()
+				// Close the other end immediately to simulate successful connection
+				// that the HTTP client can use (but we don't actually use it)
+				_ = conn2.Close()
+				return conn1, nil
 			}
 			// Should never reach here if first succeeds
 			return nil, errors.New("should not be called")
 		}
 
-		// Custom resolver that returns a public IP first, then loopback
+		// Custom resolver that returns TWO PUBLIC IPs
 		mixedResolver := func(ctx context.Context, network, host string) ([]net.IP, error) {
 			return []net.IP{
-				net.ParseIP("8.8.8.8"),   // Public IP (Google DNS)
-				net.ParseIP("127.0.0.1"), // Loopback - also allowed because AllowPrivate=true
+				net.ParseIP("8.8.8.8"), // Public IP 1
+				net.ParseIP("1.1.1.1"), // Public IP 2
 			}, nil
 		}
 
 		config := DefaultFetcherConfig()
 		config.Resolver = mixedResolver
 		config.Dialer = testDialer
-		config.AllowPrivate = true
+		config.AllowPrivate = false
 		f := NewFetcher(config)
 
 		ctx := context.Background()
 		_, err := f.Fetch(ctx, "http://mixed.example.com/", ProfileBrowser)
 
-		// The dialer should have been called with BOTH IPs since first fails
-		if len(dialedAddrs) != 2 {
-			t.Errorf("Expected 2 dials (first fails, second tried), got %d: %q", len(dialedAddrs), dialedAddrs)
+		// The dialer should have been called EXACTLY ONCE (first IP succeeded)
+		if len(dialedAddrs) != 1 {
+			t.Errorf("Expected exactly 1 dial (first succeeded), got %d: %q", len(dialedAddrs), dialedAddrs)
 		}
 		if !strings.Contains(dialedAddrs[0], "8.8.8.8") {
-			t.Errorf("Expected first dial to 8.8.8.8, got %q", dialedAddrs[0])
-		}
-		if !strings.Contains(dialedAddrs[1], "127.0.0.1") {
-			t.Errorf("Expected second dial to 127.0.0.1, got %q", dialedAddrs[1])
-		}
-		if err == nil {
-			t.Fatal("Expected error, got nil")
+			t.Errorf("Expected dial to 8.8.8.8, got %q", dialedAddrs[0])
 		}
 
-		// Now test with a dialer that SUCCEEDS on first call
-		// We can't easily mock a successful net.Conn, so we verify the logic
-		// by checking the code path: if err == nil, return immediately
-		// This is tested indirectly by the code structure
+		// The fetch will fail at HTTP level (not a real server), but dial succeeded
+		if err == nil {
+			t.Log("Fetch succeeded (unexpected but not an error for this test)")
+		} else {
+			t.Logf("Fetch failed at HTTP level as expected: %v", err)
+		}
 	})
 }
 
 // TestSSRF_AlwaysFalse_BreaksRebinding is a mutation test that verifies
-// DNS rebinding protection would be broken if isBlockedIP always returned false.
-// If isBlockedIP always returns false (allows all IPs), then the dialer
-// would receive the hostname instead of checked IPs, allowing DNS rebinding.
-// This test demonstrates that the SSRF guard MUST check all IPs before dialing.
-func TestSSRF_AlwaysFalse_BreaksRebinding(t *testing.T) {
-	// This test simulates a broken isBlockedIP that always returns false (allows everything)
-	// by using AllowPrivate=true which bypasses private IP blocking.
-	// The real ssrfGuardedDialer resolves the host, checks ALL IPs, then dials IPs directly.
-	// If isBlockedIP were broken (always false), it would still dial IPs directly,
-	// but a hypothetical broken implementation might pass hostname to dialer.
-
-	// We verify the CORRECT behavior: dialer is always called with IP addresses, never hostname
+// TestSSRF_MixedPublicPrivateRejected tests that when resolver returns mixed
+// public and private IPs, the fetcher rejects the entire host if ANY IP is blocked
+// (per SSRF best practice). Also verifies that even when private IPs are allowed,
+// the dialer is always called with IP addresses, never the hostname (DNS rebinding protection).
+func TestSSRF_MixedPublicPrivateRejected(t *testing.T) {
 	var dialedAddrs []string
 	var dialMu sync.Mutex
 
@@ -720,24 +706,23 @@ func TestSSRF_AlwaysFalse_BreaksRebinding(t *testing.T) {
 		t.Errorf("Expected ErrBlockedIP, got %v", err)
 	}
 
-	// Verify dialer was NEVER called (all IPs blocked, so no dial attempted)
+	// Verify dialer was NEVER called (all IPs blocked because ANY private IP rejects entire host)
 	if len(dialedAddrs) != 0 {
 		t.Errorf("Dialer should not be called when IPs are blocked, got calls: %q", dialedAddrs)
 	}
 
-	// Test with AllowPrivate=true (simulating broken isBlockedIP that allows everything)
+	// Test with AllowPrivate=true (private IPs allowed - all IPs are allowed)
 	dialedAddrs = nil // reset
-	configBroken := DefaultFetcherConfig()
-	configBroken.Resolver = mixedResolver
-	configBroken.Dialer = recordingDialer
-	configBroken.AllowPrivate = true // This simulates isBlockedIP always returning false
-	fBroken := NewFetcher(configBroken)
+	configAllowed := DefaultFetcherConfig()
+	configAllowed.Resolver = mixedResolver
+	configAllowed.Dialer = recordingDialer
+	configAllowed.AllowPrivate = true // Allow private IPs
+	fAllowed := NewFetcher(configAllowed)
 
-	_, err = fBroken.Fetch(ctx, "http://example.com/", ProfileBrowser)
+	_, err = fAllowed.Fetch(ctx, "http://example.com/", ProfileBrowser)
 
-	// Even with AllowPrivate=true (simulating broken isBlockedIP),
-	// the dialer should still be called with IP ADDRESSES, never the hostname
-	// This is the key DNS rebinding protection: we NEVER pass hostname to dialer
+	// Even with private IPs allowed, the dialer should still be called with IP ADDRESSES,
+	// never the hostname. This is the key DNS rebinding protection: we NEVER pass hostname to dialer.
 	if len(dialedAddrs) == 0 {
 		t.Fatal("Dialer was not called")
 	}
