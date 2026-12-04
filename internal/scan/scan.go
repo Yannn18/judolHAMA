@@ -225,9 +225,24 @@ func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, e
 
 	// Save evidence if configured
 	if config.EvidenceDir != "" && (v.State == verdict.StateConfirmed || v.State == verdict.StateSuspected) {
-		evidencePath := output.SaveEvidence(config.EvidenceDir, host, browserResult)
-		if evidencePath != "" {
-			v.Evidence = evidencePath
+		// Save evidence for each profile that matched
+		var evidencePaths []string
+		for profile, fetchResult := range fetchResults {
+			if fetchResult == nil || fetchResult.Error != nil || fetchResult.Body == "" {
+				continue
+			}
+			profileMatches := matches[string(profile)]
+			// Save if this profile has matches, or if cloaking and this profile has no matches (non-matching profile in cloaking)
+			if len(profileMatches) > 0 || (v.Cloaking && len(profileMatches) == 0) {
+				evidencePath := output.SaveEvidence(config.EvidenceDir, host, fetchResult)
+				if evidencePath != "" {
+					evidencePaths = append(evidencePaths, evidencePath)
+				}
+			}
+		}
+		// Store the first evidence path for backward compatibility
+		if len(evidencePaths) > 0 {
+			v.Evidence = evidencePaths[0]
 		}
 	}
 
