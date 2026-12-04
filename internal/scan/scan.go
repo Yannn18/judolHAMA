@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ type ScanConfig struct {
 	EvidenceDir    string
 	Limit          int
 	Quiet          bool
+	DebugFetch     bool // print per-profile fetch status/size/final URL
 	Progress       func(scanned, total int)
 	ResultHandler  func(*Result) error
 }
@@ -138,6 +140,26 @@ func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, e
 			hasSuccessfulFetch = true
 			targetURL = httpURL
 			// Continue to next profile for cloaking detection
+		}
+	}
+
+	// Debug fetch output if enabled
+	if config.DebugFetch {
+		for _, profile := range config.Profiles {
+			result := fetchResults[profile]
+			if result == nil {
+				fmt.Fprintf(os.Stderr, "DEBUG-FETCH: profile=%s host=%s error=nil result\n", profile, host)
+				continue
+			}
+			status := result.StatusCode
+			bodySize := len(result.Body)
+			finalURL := result.FinalURL
+			errStr := "<nil>"
+			if result.Error != nil {
+				errStr = result.Error.Error()
+			}
+			fmt.Fprintf(os.Stderr, "DEBUG-FETCH: profile=%s host=%s status=%d size=%d final_url=%s error=%s\n",
+				profile, host, status, bodySize, finalURL, errStr)
 		}
 	}
 

@@ -48,6 +48,7 @@ func main() {
 		checkRules     bool
 		limit          int
 		quiet          bool
+		debugFetch     bool
 		showVersion    bool
 		allowPrivate   bool
 	)
@@ -78,6 +79,7 @@ func main() {
 	flag.BoolVar(&checkRules, "check-rules", false, "Compile rules and report count, then exit")
 	flag.IntVar(&limit, "limit", 0, "Limit number of hosts to scan (0 = unlimited)")
 	flag.BoolVar(&quiet, "quiet", false, "Suppress progress output")
+	flag.BoolVar(&debugFetch, "debug-fetch", false, "Print per-profile fetch status/size/final URL")
 	flag.BoolVar(&showVersion, "version", false, "Show version and exit")
 	flag.BoolVar(&allowPrivate, "allow-private", false, "Allow private IP addresses (for testing only)")
 
@@ -338,6 +340,7 @@ func main() {
 		EvidenceDir:    evidenceDir,
 		Limit:          limit,
 		Quiet:          quiet,
+		DebugFetch:     debugFetch,
 		Progress: func(scanned, total int) {
 			// Progress callback if needed
 		},

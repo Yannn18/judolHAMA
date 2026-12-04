@@ -113,8 +113,15 @@ func (w *JSONLWriter) Write(v *verdict.Verdict) error {
 		ScannedAt:         v.Timestamp,
 		DurationMs:        0, // Would need to be tracked
 		Rules:             convertMatches(v.Matches),
-		Reason:            v.Error,
+		Reason:            v.Reason, // Use the new Reason field
 		Warnings:          nil,
+		EvidencePath:      v.Evidence,
+		// Observability fields
+		HTTPStatus:   v.HTTPStatus,
+		BodySize:     v.BodySize,
+		ContentType:  v.ContentType,
+		FinalURL:     v.FinalURL,
+		HopCount:     v.HopCount,
 	}
 
 	data, err := json.Marshal(output)
@@ -147,6 +154,13 @@ type JSONLVerdict struct {
 	DurationMs        int64            `json:"duration_ms,omitempty"`
 	Warnings          []string         `json:"warnings,omitempty"`
 	EvidencePath      string           `json:"evidence_path,omitempty"`
+
+	// Observability fields
+	HTTPStatus  int    `json:"http_status,omitempty"`
+	BodySize    int    `json:"body_size,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	FinalURL    string `json:"final_url,omitempty"`
+	HopCount    int    `json:"hop_count,omitempty"`
 }
 
 // JSONLRuleMatch represents a rule match in JSONL output.

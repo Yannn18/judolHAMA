@@ -182,8 +182,8 @@ type Verdict struct {
 	Key       string // input entry key (full URL for explicit targets, host otherwise)
 	Host      string
 	State     VerdictState
-	Score     int // highest score among matching technical rules
-	MaxScore  int // maximum score among all matching rules
+	Score     int    // highest score among matching technical rules
+	MaxScore  int    // maximum score among all matching rules
 	Matches   []MatchInfo
 	Evidence  string // path to evidence file if saved
 	FetchURL  string // URL that was fetched
@@ -191,6 +191,14 @@ type Verdict struct {
 	Error     string // error message if any
 	Timestamp string // RFC3339 timestamp
 	Cloaking  bool   // true if cloaking was detected (one profile matches, another doesn't)
+
+	// Observability fields
+	Reason     string // what decided the state (e.g., "matches", "cloaking", "non_text", "403_blocked")
+	HTTPStatus int    // HTTP status code from the fetch
+	BodySize   int    // response body size in bytes
+	ContentType string // Content-Type header
+	FinalURL   string // final URL after redirects
+	HopCount   int    // number of redirects (hops)
 }
 
 // DetermineVerdict determines the verdict for a host based on fetch results and rule matches.
@@ -215,6 +223,42 @@ func DetermineVerdict(
 		MaxScore:  0,
 		Score:     0,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
+	}
+
+	// Pick a representative fetch result for observability fields
+	// Prefer: first successful result with matches, then first successful result
+	var representativeResult *fetch.FetchResult
+	for profile, result := range fetchResults {
+		if result != nil && result.Error == nil && result.Body != "" {
+			if len(matches[profile]) > 0 {
+				representativeResult = result
+				break
+			}
+			if representativeResult == nil {
+				representativeResult = result
+			}
+		}
+	}
+	// If no successful result, pick first non-nil result
+	if representativeResult == nil {
+		for _, result := range fetchResults {
+			if result != nil {
+				representativeResult = result
+				break
+			}
+		}
+	}
+
+	// Populate observability fields from representative result
+	if representativeResult != nil {
+		v.HTTPStatus = representativeResult.StatusCode
+		v.BodySize = len(representativeResult.Body)
+		v.ContentType = representativeResult.ContentType
+		v.FinalURL = representativeResult.FinalURL
+		// Calculate hop count (redirects)
+		if representativeResult.Redirected {
+			v.HopCount = 1 // At least 1 redirect; exact count would need redirect history
+		}
 	}
 
 	// Collect all matches from all profiles
@@ -255,6 +299,7 @@ func DetermineVerdict(
 	for _, result := range fetchResults {
 		if result.Error == fetch.ErrNonTextContent {
 			v.State = StateNonText
+			v.Reason = "non_text"
 			return v
 		}
 	}
@@ -269,22 +314,28 @@ func DetermineVerdict(
 			switch errKind {
 			case ErrKindDNSTemporary:
 				v.State = StateUnreachable
+				v.Reason = "dns_temporary"
 				return v
 			case ErrKindDNS:
 				v.State = StateDead
+				v.Reason = "dns_nxdomain"
 				return v
 			case ErrKindConnection:
 				v.State = StateUnreachable
+				v.Reason = "connection_error"
 				return v
 			case ErrKindSinkhole, ErrKindBlockedIP:
 				v.State = StateSinkholed
+				v.Reason = "sinkholed"
 				return v
 			case ErrKindNonText:
 				v.State = StateNonText
+				v.Reason = "non_text"
 				return v
 			default:
 				// Unknown error -> unreachable
 				v.State = StateUnreachable
+				v.Reason = "unknown_error"
 				return v
 			}
 		}
@@ -300,22 +351,47 @@ func DetermineVerdict(
 	}
 	if allEmpty {
 		v.State = StateEmpty
+		v.Reason = "empty_body"
 		return v
+	}
+
+	// Handle non-2xx HTTP status codes - never end in clean
+	// Check all successful results for non-2xx status
+	for _, result := range fetchResults {
+		if result != nil && result.Error == nil {
+			status := result.StatusCode
+			if status < 200 || status >= 300 {
+				// Non-2xx response
+				switch status {
+				case 401, 403, 429, 503:
+					v.State = StateBlocked // or StateChallenge
+					v.Reason = fmt.Sprintf("http_%d_blocked", status)
+				default:
+					v.State = StateUnreachable
+					v.Reason = fmt.Sprintf("http_%d_unreachable", status)
+				}
+				return v
+			}
+		}
 	}
 
 	// Check page classification
 	switch pageKind {
 	case "blocked":
 		v.State = StateBlocked
+		v.Reason = "page_blocked"
 		return v
 	case "challenge":
 		v.State = StateChallenge
+		v.Reason = "page_challenge"
 		return v
 	case "parked":
 		v.State = StateParked
+		v.Reason = "page_parked"
 		return v
 	case "needs_render":
 		v.State = StateNeedsRender
+		v.Reason = "page_needs_render"
 		return v
 	}
 
@@ -331,6 +407,7 @@ func DetermineVerdict(
 	// If no considered matches, fall through to clean
 	if len(consideredMatches) == 0 {
 		v.State = StateClean
+		v.Reason = "clean"
 		return v
 	}
 
@@ -355,7 +432,7 @@ func DetermineVerdict(
 	}
 	distinctKw := len(kwRuleNames)
 
-	// v.MaxScore was already set to max of ALL matches during collection (lines 150-152)
+	// v.MaxScore was already set to max of ALL matches during collection
 	// v.Score should be best among considered matches (0 if no considered matches)
 	v.Score = best
 
@@ -363,16 +440,20 @@ func DetermineVerdict(
 	confirmed := false
 	if best >= config.ConfirmScore {
 		confirmed = true
+		v.Reason = "score_above_confirm"
 	} else if len(techs) > 0 && len(kws) > 0 {
 		confirmed = true
+		v.Reason = "technical_plus_keyword"
 	} else if distinctKw >= 3 {
 		confirmed = true
+		v.Reason = "three_keyword_rules"
 	}
 
 	if confirmed {
 		v.State = StateConfirmed
 	} else {
 		v.State = StateSuspected
+		v.Reason = "score_above_min"
 	}
 
 	// STEP 4: Cloaking detection and promotion
@@ -381,6 +462,9 @@ func DetermineVerdict(
 		v.Cloaking = true
 		if v.State == StateSuspected {
 			v.State = StateConfirmed
+			v.Reason = "cloaking_promotion"
+		} else {
+			v.Reason = "cloaking_detected"
 		}
 	}
 

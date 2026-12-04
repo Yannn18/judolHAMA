@@ -109,6 +109,7 @@ func TestDetermineVerdictTable(t *testing.T) {
 		wantMaxScore   int
 		wantCloaking   bool
 		wantMatchCount int
+		wantReason     string
 	}{
 		// --- Error states ---
 		{
@@ -341,6 +342,128 @@ func TestDetermineVerdictTable(t *testing.T) {
 			wantScore:    0,
 			wantMaxScore: 0,
 			wantCloaking: false,
+		},
+
+		// --- Non-2xx HTTP status codes (never end in clean) ---
+		{
+			name: "http_401_unauthorized_blocked",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": {
+					URL:         "http://example.com",
+					StatusCode:  401,
+					Body:        "<html>Unauthorized</html>",
+					ContentType: "text/html",
+					Error:       nil,
+				},
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateBlocked,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+			wantReason:   "http_401_blocked",
+		},
+		{
+			name: "http_403_forbidden_blocked",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": {
+					URL:         "http://example.com",
+					StatusCode:  403,
+					Body:        "<html>Forbidden</html>",
+					ContentType: "text/html",
+					Error:       nil,
+				},
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateBlocked,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+			wantReason:   "http_403_blocked",
+		},
+		{
+			name: "http_429_too_many_requests_blocked",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": {
+					URL:         "http://example.com",
+					StatusCode:  429,
+					Body:        "<html>Rate Limited</html>",
+					ContentType: "text/html",
+					Error:       nil,
+				},
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateBlocked,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+			wantReason:   "http_429_blocked",
+		},
+		{
+			name: "http_503_service_unavailable_blocked",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": {
+					URL:         "http://example.com",
+					StatusCode:  503,
+					Body:        "<html>Service Unavailable</html>",
+					ContentType: "text/html",
+					Error:       nil,
+				},
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateBlocked,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+			wantReason:   "http_503_blocked",
+		},
+		{
+			name: "http_404_not_found_unreachable",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": {
+					URL:         "http://example.com",
+					StatusCode:  404,
+					Body:        "<html>Not Found</html>",
+					ContentType: "text/html",
+					Error:       nil,
+				},
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+			wantReason:   "http_404_unreachable",
+		},
+		{
+			name: "http_500_internal_server_error_unreachable",
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser": {
+					URL:         "http://example.com",
+					StatusCode:  500,
+					Body:        "<html>Internal Server Error</html>",
+					ContentType: "text/html",
+					Error:       nil,
+				},
+			},
+			matches:      map[string][]engine.Match{},
+			pageKind:     "clean",
+			config:       defaultConfig,
+			wantState:    StateUnreachable,
+			wantScore:    0,
+			wantMaxScore: 0,
+			wantCloaking: false,
+			wantReason:   "http_500_unreachable",
 		},
 
 		// --- Core verdict logic (PRD FR4) ---
@@ -679,6 +802,9 @@ func TestDetermineVerdictTable(t *testing.T) {
 			}
 			if len(v.Matches) != tt.wantMatchCount {
 				t.Errorf("Match count = %d, want %d", len(v.Matches), tt.wantMatchCount)
+			}
+			if tt.wantReason != "" && v.Reason != tt.wantReason {
+				t.Errorf("Reason = %q, want %q", v.Reason, tt.wantReason)
 			}
 		})
 	}
