@@ -862,6 +862,31 @@ func TestDetectCloaking(t *testing.T) {
 			},
 			wantCloaking: false,
 		},
+		{
+			name: "same_decoded_content_different_encodings_no_cloaking",
+			// Simulates: browser gets gzip, googlebot gets identity, but decoded body is identical
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser":   {URL: "http://example.com", StatusCode: 200, Body: "slot gacor gambling content", Error: nil},
+				"googlebot": {URL: "http://example.com", StatusCode: 200, Body: "slot gacor gambling content", Error: nil},
+			},
+			matches: map[string][]engine.Match{
+				"browser":   {{Rule: engine.Rule{Identifier: "Judol_1", Family: "keywords", Score: 70}, Score: 70}},
+				"googlebot": {{Rule: engine.Rule{Identifier: "Judol_1", Family: "keywords", Score: 70}, Score: 70}},
+			},
+			wantCloaking: false,
+		},
+		{
+			name: "real_cloaking_different_decoded_content_per_profile",
+			// Real cloaking: googlebot sees gambling, browser sees benign
+			fetchResults: map[string]*fetch.FetchResult{
+				"browser":   {URL: "http://example.com", StatusCode: 200, Body: "welcome to our benign site", Error: nil},
+				"googlebot": {URL: "http://example.com", StatusCode: 200, Body: "slot gacor jackpot maxwin", Error: nil},
+			},
+			matches: map[string][]engine.Match{
+				"googlebot": {{Rule: engine.Rule{Identifier: "Judol_1", Family: "keywords", Score: 70}, Score: 70}},
+			},
+			wantCloaking: true,
+		},
 	}
 
 	for _, tt := range tests {
