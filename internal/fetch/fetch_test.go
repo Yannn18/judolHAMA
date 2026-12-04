@@ -1,6 +1,9 @@
 package fetch
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"errors"
 	"net"
@@ -861,5 +864,311 @@ func TestSSRF_ConnectErrorNotDNS(t *testing.T) {
 	}
 	if !strings.Contains(dialedAddr, "8.8.8.8") {
 		t.Errorf("Expected dial to 8.8.8.8, got %q", dialedAddr)
+	}
+}
+
+// TestFetch_GzipEncoding tests that gzip-encoded responses are auto-decoded
+// and the decompressed body is scanned (not the compressed bytes).
+func TestFetch_GzipEncoding(t *testing.T) {
+	// Create a test server that returns gzip-compressed HTML
+	testHTML := "<html><body><h1>Test Page</h1><p>slot gacor judi online</p></body></html>"
+	var gzipBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzipBuf)
+	gz.Write([]byte(testHTML))
+	gz.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		w.Write(gzipBuf.Bytes())
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.MaxBody = 1024 * 1024 // 1MB
+	config.AllowPrivate = true   // Allow localhost for test servers
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+
+	if result.Error != nil {
+		t.Fatalf("Fetch returned error: %v", result.Error)
+	}
+
+	// The body should be decompressed
+	if !strings.Contains(result.Body, "slot gacor") {
+		t.Errorf("Expected decompressed body to contain 'slot gacor', got: %s", result.Body)
+	}
+	if strings.Contains(result.Body, "\x1f\x8b") {
+		t.Error("Body should not contain gzip magic bytes")
+	}
+}
+
+// TestFetch_DeflateEncoding tests that deflate-encoded responses are auto-decoded.
+func TestFetch_DeflateEncoding(t *testing.T) {
+	testHTML := "<html><body><h1>Test Page</h1><p>slot gacor judi online</p></body></html>"
+	var deflateBuf bytes.Buffer
+	// Use zlib (which is what HTTP deflate typically uses)
+	zw := zlib.NewWriter(&deflateBuf)
+	zw.Write([]byte(testHTML))
+	zw.Close()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "deflate")
+		w.WriteHeader(http.StatusOK)
+		w.Write(deflateBuf.Bytes())
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.MaxBody = 1024 * 1024
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+
+	if result.Error != nil {
+		t.Fatalf("Fetch returned error: %v", result.Error)
+	}
+
+	// The body should be decompressed
+	if !strings.Contains(result.Body, "slot gacor") {
+		t.Errorf("Expected decompressed body to contain 'slot gacor', got: %s", result.Body)
+	}
+	if strings.Contains(result.Body, "\x78\x9c") {
+		t.Error("Body should not contain zlib magic bytes")
+	}
+}
+
+// TestFetch_InvalidCompressedData tests that invalid compressed data
+// returns a non-text error rather than corrupting the scan.
+func TestFetch_InvalidCompressedData(t *testing.T) {
+	// Invalid gzip data
+	invalidGzip := []byte{0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff} // truncated
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		w.Write(invalidGzip)
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.MaxBody = 1024 * 1024
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	// Should get an error (either decompression fails or we detect residual compression)
+	if err == nil && result.Error == nil {
+		t.Fatal("Expected error for invalid gzip data, got nil")
+	}
+
+	// The error should be related to non-text content or decompression failure
+	if result.Error != nil && !errors.Is(result.Error, ErrNonTextContent) {
+		// Could be a decompression error from Go's http package
+		t.Logf("Got error (acceptable): %v", result.Error)
+	}
+}
+
+// TestFetch_DecompressionBomb tests that a small compressed payload
+// that expands past max-body is stopped at the limit (not exhausting memory).
+func TestFetch_DecompressionBomb(t *testing.T) {
+	// Create a highly compressible payload (repeated "A") that's small when compressed
+	// but large when decompressed
+	largeHTML := strings.Repeat("<p>AAAAAAAAAA</p>", 50000) // ~500KB when decompressed
+	var gzipBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzipBuf)
+	gz.Write([]byte(largeHTML))
+	gz.Close()
+
+	compressedSize := gzipBuf.Len()
+	t.Logf("Compressed size: %d bytes, decompressed: %d bytes", compressedSize, len(largeHTML))
+
+	// Set maxBody smaller than decompressed size but larger than compressed
+	config := DefaultFetcherConfig()
+	config.MaxBody = 10000 // 10KB limit
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		w.Write(gzipBuf.Bytes())
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	// Should hit max body limit on DECOMPRESSED size
+	if err == nil && result.Error == nil {
+		t.Fatal("Expected ErrMaxBodyExceeded for decompression bomb, got success")
+	}
+
+	if result.Error != nil && !errors.Is(result.Error, ErrMaxBodyExceeded) {
+		t.Errorf("Expected ErrMaxBodyExceeded, got %v", result.Error)
+	}
+
+	// Body should be truncated or error returned
+	if result.Body != "" && int64(len(result.Body)) > config.MaxBody {
+		t.Errorf("Body should not exceed maxBody (%d), got %d", config.MaxBody, len(result.Body))
+	}
+}
+
+// TestFetch_ResidualBrotli tests that brotli-compressed bodies (which Go doesn't decode)
+// are detected as non-text.
+func TestFetch_ResidualBrotli(t *testing.T) {
+	// Simulate brotli-compressed data (magic bytes heuristic)
+	// Real brotli would need the brotli library, so we use a heuristic pattern
+	brotliLike := []byte{0x1b, 0x00, 0x00, 0x00} // brotli-like header + non-text data
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// No Content-Encoding header - server lies
+		w.WriteHeader(http.StatusOK)
+		w.Write(brotliLike)
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.MaxBody = 1024 * 1024
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, err := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	// Should be detected as non-text due to compression magic heuristic
+	if result.Error == nil || !errors.Is(result.Error, ErrNonTextContent) {
+		t.Errorf("Expected ErrNonTextContent for brotli-like body, got error: %v, result.Error: %v", err, result.Error)
+	}
+}
+
+// TestFetch_UnsupportedContentEncoding tests that unsupported Content-Encoding
+// (like br/brotli, zstd, etc.) returns non_text with proper reason,
+// never attempting rule matching on compressed bytes.
+func TestFetch_UnsupportedContentEncoding(t *testing.T) {
+	// Test with brotli (br) encoding - server replies with Content-Encoding: br
+	// regardless of request Accept-Encoding header
+	brotliData := []byte{0x1b, 0x00, 0x00, 0x00, 'h', 'e', 'l', 'l', 'o'} // brotli-like compressed data
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "br") // Unsupported encoding
+		w.WriteHeader(http.StatusOK)
+		w.Write(brotliData)
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.MaxBody = 1024 * 1024
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, _ := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	// Should be non_text with "unsupported content-encoding: br" reason
+	if result.Error == nil {
+		t.Fatal("Expected error for unsupported content-encoding br, got success")
+	}
+	if !errors.Is(result.Error, ErrNonTextContent) {
+		t.Errorf("Expected ErrNonTextContent, got %v", result.Error)
+	}
+	errStr := result.Error.Error()
+	if !strings.Contains(errStr, "unsupported content-encoding: br") {
+		t.Errorf("Expected error to contain 'unsupported content-encoding: br', got: %s", errStr)
+	}
+	// Body should be empty (never attempt rule matching on compressed bytes)
+	if result.Body != "" {
+		t.Errorf("Body should be empty for unsupported encoding, got %d bytes", len(result.Body))
+	}
+}
+
+// TestFetch_UnsupportedContentEncodingZstd tests zstd encoding
+func TestFetch_UnsupportedContentEncodingZstd(t *testing.T) {
+	zstdData := []byte{0x28, 0xb5, 0x2f, 0xfd} // zstd magic bytes
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "zstd")
+		w.WriteHeader(http.StatusOK)
+		w.Write(zstdData)
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.MaxBody = 1024 * 1024
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, _ := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	if result.Error == nil {
+		t.Fatal("Expected error for unsupported content-encoding zstd, got success")
+	}
+	if !errors.Is(result.Error, ErrNonTextContent) {
+		t.Errorf("Expected ErrNonTextContent, got %v", result.Error)
+	}
+	errStr := result.Error.Error()
+	if !strings.Contains(errStr, "unsupported content-encoding: zstd") {
+		t.Errorf("Expected error to contain 'unsupported content-encoding: zstd', got: %s", errStr)
+	}
+	if result.Body != "" {
+		t.Errorf("Body should be empty for unsupported encoding, got %d bytes", len(result.Body))
+	}
+}
+
+// TestFetch_UnsupportedContentEncodingMultiple tests multiple encodings with one unsupported
+func TestFetch_UnsupportedContentEncodingMultiple(t *testing.T) {
+	// Server sends "gzip, br" - we support gzip but not br
+	data := []byte("test data")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip, br")
+		w.WriteHeader(http.StatusOK)
+		w.Write(data)
+	}))
+	defer server.Close()
+
+	config := DefaultFetcherConfig()
+	config.MaxBody = 1024 * 1024
+	config.AllowPrivate = true
+	f := NewFetcher(config)
+
+	ctx := context.Background()
+	result, _ := f.Fetch(ctx, server.URL, ProfileBrowser)
+
+	if result.Error == nil {
+		t.Fatal("Expected error for mixed encoding with unsupported br, got success")
+	}
+	if !errors.Is(result.Error, ErrNonTextContent) {
+		t.Errorf("Expected ErrNonTextContent, got %v", result.Error)
+	}
+	errStr := result.Error.Error()
+	if !strings.Contains(errStr, "unsupported content-encoding: br") {
+		t.Errorf("Expected error to contain 'unsupported content-encoding: br', got: %s", errStr)
+	}
+	if result.Body != "" {
+		t.Errorf("Body should be empty for unsupported encoding, got %d bytes", len(result.Body))
 	}
 }

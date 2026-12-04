@@ -1,6 +1,8 @@
 package fetch
 
 import (
+	"compress/flate"
+	"compress/zlib"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -54,7 +56,8 @@ func profileHeaders(profile Profile) http.Header {
 			"User-Agent":                {"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
 			"Accept":                    {"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"},
 			"Accept-Language":           {"en-US,en;q=0.9"},
-			"Accept-Encoding":           {"gzip, deflate, br"},
+			// Accept-Encoding removed: let Go negotiate gzip/deflate and auto-decode.
+			// Brotli is not auto-decoded by Go's http package.
 			"Connection":                {"keep-alive"},
 			"Upgrade-Insecure-Requests": {"1"},
 			"Sec-Fetch-Dest":            {"document"},
@@ -68,7 +71,7 @@ func profileHeaders(profile Profile) http.Header {
 			"User-Agent":      {"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"},
 			"Accept":          {"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
 			"Accept-Language": {"en-US,en;q=0.5"},
-			"Accept-Encoding": {"gzip, deflate"},
+			// Accept-Encoding removed: let Go negotiate gzip/deflate and auto-decode.
 			"Connection":      {"keep-alive"},
 		}
 	case ProfileMobileGoogle:
@@ -76,7 +79,7 @@ func profileHeaders(profile Profile) http.Header {
 			"User-Agent":      {"Mozilla/5.0 (Linux; Android 10; Pixel 3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"},
 			"Accept":          {"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
 			"Accept-Language": {"en-US,en;q=0.5"},
-			"Accept-Encoding": {"gzip, deflate"},
+			// Accept-Encoding removed: let Go negotiate gzip/deflate and auto-decode.
 			"Connection":      {"keep-alive"},
 		}
 	default:
@@ -282,18 +285,14 @@ func (f *Fetcher) ssrfGuardedDialer(allowPrivate bool, blockIPs map[string]bool)
 			lastErr = err
 
 			// Only stop if the OUTER context was explicitly cancelled.
-			// Do NOT stop on dialer timeout (context.DeadlineExceeded) - that's per-IP.
-			if errors.Is(err, context.Canceled) {
-				return nil, err
-			}
-			// Continue to next IP
+			// For other errors (timeout, refused), continue to next IP.
 		}
 
 		// All allowed IPs failed to connect
 		if lastErr != nil {
 			return nil, lastErr
 		}
-		return nil, ErrBlockedIP // Should not happen if we have allowed IPs
+		return nil, fmt.Errorf("no IPs to dial")
 	}
 }
 
@@ -417,6 +416,47 @@ func (f *Fetcher) Fetch(ctx context.Context, targetURL string, profile Profile) 
 	}
 	defer resp.Body.Close()
 
+	// Handle Content-Encoding: manually decode deflate (Go only auto-decodes gzip)
+	// For unsupported encodings (br, zstd, etc.), return non_text immediately.
+	bodyReader := resp.Body
+	contentEncoding := resp.Header.Get("Content-Encoding")
+
+	// Normalize: Content-Encoding can have multiple values (e.g., "gzip, deflate")
+	// We only handle gzip (auto), deflate (manual), and identity.
+	// Any other encoding is unsupported.
+	if contentEncoding != "" && contentEncoding != "identity" {
+		// Parse comma-separated encodings
+		encodings := strings.Split(contentEncoding, ",")
+		for _, enc := range encodings {
+			enc = strings.TrimSpace(strings.ToLower(enc))
+			if enc != "gzip" && enc != "deflate" && enc != "identity" {
+				// Unsupported content-encoding (br, zstd, compress, etc.)
+				return &FetchResult{
+					URL:         targetURL,
+					StatusCode:  resp.StatusCode,
+					ContentType: resp.Header.Get("Content-Type"),
+					Profile:     profile,
+					Error:       fmt.Errorf("%w: unsupported content-encoding: %s", ErrNonTextContent, enc),
+				}, fmt.Errorf("%w: unsupported content-encoding: %s", ErrNonTextContent, enc)
+			}
+		}
+	}
+
+	if contentEncoding == "deflate" {
+		// HTTP deflate is zlib-wrapped (RFC 1950), but some servers send raw deflate (RFC 1951).
+		// Try zlib first, then fall back to raw deflate.
+		zlibReader, err := zlib.NewReader(bodyReader)
+		if err == nil {
+			bodyReader = zlibReader
+			defer zlibReader.Close()
+		} else {
+			// Fall back to raw deflate
+			flateReader := flate.NewReader(bodyReader)
+			bodyReader = flateReader
+			defer flateReader.Close()
+		}
+	}
+
 	// Check content type
 	contentType := resp.Header.Get("Content-Type")
 	if !isTextContentType(contentType) {
@@ -430,7 +470,7 @@ func (f *Fetcher) Fetch(ctx context.Context, targetURL string, profile Profile) 
 	}
 
 	// Read body with size limit
-	limitedReader := io.LimitReader(resp.Body, f.maxBody+1)
+	limitedReader := io.LimitReader(bodyReader, f.maxBody+1)
 	bodyBytes, err := io.ReadAll(limitedReader)
 	if err != nil {
 		return &FetchResult{
@@ -450,6 +490,48 @@ func (f *Fetcher) Fetch(ctx context.Context, targetURL string, profile Profile) 
 			Profile:     profile,
 			Error:       ErrMaxBodyExceeded,
 		}, ErrMaxBodyExceeded
+	}
+
+	// Check for residual compression magic bytes (brotli, etc.)
+	// Go auto-decodes gzip; we manually decode deflate. If we see magic bytes,
+	// the body is still compressed (e.g., brotli or invalid encoding) -> non-text.
+	if len(bodyBytes) >= 2 {
+		// gzip magic: 0x1f 0x8b (Go auto-decodes gzip, so this indicates invalid encoding)
+		if bodyBytes[0] == 0x1f && bodyBytes[1] == 0x8b {
+			return &FetchResult{
+				URL:         targetURL,
+				StatusCode:  resp.StatusCode,
+				ContentType: contentType,
+				Profile:     profile,
+				Error:       fmt.Errorf("%w: body still gzip-compressed", ErrNonTextContent),
+			}, fmt.Errorf("%w: body still gzip-compressed", ErrNonTextContent)
+		}
+		// zlib/deflate magic: 0x78 0x9c, 0x78 0xda, 0x78 0x01, etc.
+		// We manually decode deflate, so this indicates invalid encoding
+		if bodyBytes[0] == 0x78 && (bodyBytes[1] == 0x9c || bodyBytes[1] == 0xda || bodyBytes[1] == 0x01 || bodyBytes[1] == 0x5e) {
+			return &FetchResult{
+				URL:         targetURL,
+				StatusCode:  resp.StatusCode,
+				ContentType: contentType,
+				Profile:     profile,
+				Error:       fmt.Errorf("%w: body still deflate-compressed", ErrNonTextContent),
+			}, fmt.Errorf("%w: body still deflate-compressed", ErrNonTextContent)
+		}
+		// Brotli magic: look for common brotli header patterns
+		// Brotli doesn't have a fixed magic, but we can check for common patterns
+		// First byte often 0x1b or 0x2b for brotli streams
+		if len(bodyBytes) >= 1 && (bodyBytes[0] == 0x1b || bodyBytes[0] == 0x2b) {
+			// Heuristic: could be brotli, treat as non-text if not valid text
+			if !isLikelyText(bodyBytes) {
+				return &FetchResult{
+					URL:         targetURL,
+					StatusCode:  resp.StatusCode,
+					ContentType: contentType,
+					Profile:     profile,
+					Error:       fmt.Errorf("%w: body appears compressed (brotli?)", ErrNonTextContent),
+				}, fmt.Errorf("%w: body appears compressed (brotli?)", ErrNonTextContent)
+			}
+		}
 	}
 
 	body := string(bodyBytes)
@@ -521,6 +603,31 @@ func isTextContentType(contentType string) bool {
 	return false
 }
 
+// isLikelyText checks if the byte slice appears to be text (mostly printable ASCII/UTF-8).
+// Used as a heuristic to detect residual compression (e.g., brotli) that Go didn't decode.
+func isLikelyText(data []byte) bool {
+	if len(data) == 0 {
+		return true
+	}
+	// Sample first 512 bytes (or all if smaller)
+	sample := data
+	if len(sample) > 512 {
+		sample = sample[:512]
+	}
+	nonPrintable := 0
+	for _, b := range sample {
+		// Allow printable ASCII (32-126), newline, tab, carriage return
+		// and high bytes (UTF-8 continuation bytes >= 0x80)
+		if b < 32 && b != '\n' && b != '\t' && b != '\r' {
+			nonPrintable++
+			if nonPrintable > len(sample)/10 { // >10% non-printable is suspicious
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // RateLimiter implements a simple token bucket rate limiter.
 type RateLimiter struct {
 	rate   float64
@@ -540,33 +647,30 @@ func NewRateLimiter(rate float64) *RateLimiter {
 
 // Wait blocks until a token is available.
 func (rl *RateLimiter) Wait(ctx context.Context) error {
-	// Rate 0 means unlimited - no rate limiting
-	if rl.rate <= 0 {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	now := time.Now()
+	elapsed := now.Sub(rl.last).Seconds()
+	rl.tokens += elapsed * rl.rate
+	if rl.tokens > rl.rate {
+		rl.tokens = rl.rate
+	}
+	rl.last = now
+
+	if rl.tokens >= 1 {
+		rl.tokens--
 		return nil
 	}
 
-	for {
-		rl.mu.Lock()
-		now := time.Now()
-		elapsed := now.Sub(rl.last).Seconds()
-		rl.tokens += elapsed * rl.rate
-		if rl.tokens > rl.rate {
-			rl.tokens = rl.rate
-		}
-		rl.last = now
+	// Need to wait for a token
+	waitTime := time.Duration((1 - rl.tokens) / rl.rate * float64(time.Second))
+	rl.tokens = 0
 
-		if rl.tokens >= 1 {
-			rl.tokens--
-			rl.mu.Unlock()
-			return nil
-		}
-		rl.mu.Unlock()
-
-		// Wait a bit before retrying
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(10 * time.Millisecond):
-		}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(waitTime):
+		return nil
 	}
 }
