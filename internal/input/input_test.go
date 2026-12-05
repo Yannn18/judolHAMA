@@ -338,3 +338,175 @@ test.com
 		t.Errorf("stats.Unique = %d, want 2", stats.Unique)
 	}
 }
+
+// TestSplitInputLine tests the splitInputLine function for <br> and markdown links.
+func TestSplitInputLine(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected []string
+	}{
+		{
+			name:     "simple br split",
+			input:    "example.com<br>test.com",
+			expected: []string{"example.com", "test.com"},
+		},
+		{
+			name:     "br with slash",
+			input:    "example.com<br/>test.com",
+			expected: []string{"example.com", "test.com"},
+		},
+		{
+			name:     "br with space",
+			input:    "example.com<br />test.com",
+			expected: []string{"example.com", "test.com"},
+		},
+		{
+			name:     "uppercase BR",
+			input:    "example.com<BR>test.com",
+			expected: []string{"example.com", "test.com"},
+		},
+		{
+			name:     "multiple br",
+			input:    "a.com<br>b.com<br>c.com",
+			expected: []string{"a.com", "b.com", "c.com"},
+		},
+		{
+			name:     "markdown link",
+			input:    "[Example](https://example.com)",
+			expected: []string{"https://example.com"},
+		},
+		{
+			name:     "markdown link with text before",
+			input:    "Check out [Example](https://example.com) for more",
+			expected: []string{"Check out", "https://example.com", "for more"},
+		},
+		{
+			name:     "multiple markdown links",
+			input:    "[A](https://a.com) and [B](https://b.com)",
+			expected: []string{"https://a.com", "and", "https://b.com"},
+		},
+		{
+			name:     "mixed br and markdown",
+			input:    "example.com<br>[Test](https://test.com)",
+			expected: []string{"example.com", "https://test.com"},
+		},
+		{
+			name:     "no split needed",
+			input:    "example.com",
+			expected: []string{"example.com"},
+		},
+		{
+			name:     "empty string",
+			input:    "",
+			expected: []string{""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := splitInputLine(tt.input)
+			if len(result) != len(tt.expected) {
+				t.Errorf("splitInputLine(%q) = %v, want %v", tt.input, result, tt.expected)
+				return
+			}
+			for i, v := range result {
+				if v != tt.expected[i] {
+					t.Errorf("splitInputLine(%q)[%d] = %q, want %q", tt.input, i, v, tt.expected[i])
+				}
+			}
+		})
+	}
+}
+
+// TestParseReader_BrSplit tests that lines with <br> are split into separate entries.
+func TestParseReader_BrSplit(t *testing.T) {
+	input := `example.com<br>test.com
+another.com
+`
+	reader := strings.NewReader(input)
+	entries, stats, err := ParseReader(reader)
+	if err != nil {
+		t.Fatalf("ParseReader error: %v", err)
+	}
+
+	// Should have 3 entries: example.com, test.com, another.com
+	if len(entries) != 3 {
+		t.Errorf("expected 3 entries, got %d: %v", len(entries), entries)
+	}
+	if stats.Unique != 3 {
+		t.Errorf("stats.Unique = %d, want 3", stats.Unique)
+	}
+	if stats.Lines != 2 {
+		t.Errorf("stats.Lines = %d, want 2 (original lines)", stats.Lines)
+	}
+}
+
+// TestParseReader_MarkdownLinks tests that markdown links are extracted as separate entries.
+func TestParseReader_MarkdownLinks(t *testing.T) {
+	input := `[Example](https://example.com)
+[Test](http://test.com:8080/path)
+`
+	reader := strings.NewReader(input)
+	entries, stats, err := ParseReader(reader)
+	if err != nil {
+		t.Fatalf("ParseReader error: %v", err)
+	}
+
+	// Should have 2 entries with the URLs from markdown links
+	if len(entries) != 2 {
+		t.Errorf("expected 2 entries, got %d: %v", len(entries), entries)
+	}
+	if stats.Unique != 2 {
+		t.Errorf("stats.Unique = %d, want 2", stats.Unique)
+	}
+	if stats.Lines != 2 {
+		t.Errorf("stats.Lines = %d, want 2", stats.Lines)
+	}
+
+	// Check that the URLs are properly extracted
+	if entries[0].URL != "https://example.com" {
+		t.Errorf("entry[0].URL = %q, want https://example.com", entries[0].URL)
+	}
+	if entries[1].URL != "http://test.com:8080/path" {
+		t.Errorf("entry[1].URL = %q, want http://test.com:8080/path", entries[1].URL)
+	}
+}
+
+// TestParseReader_RejectedStats tests that rejected count and samples are tracked.
+func TestParseReader_RejectedStats(t *testing.T) {
+	input := `# comment
+invalid_
+localhost
+valid.com
+`
+	reader := strings.NewReader(input)
+	_, stats, err := ParseReader(reader)
+	if err != nil {
+		t.Fatalf("ParseReader error: %v", err)
+	}
+
+	// Rejected = skipped (comment, localhost) + invalid (invalid_) = 3
+	if stats.Rejected != 3 {
+		t.Errorf("stats.Rejected = %d, want 3", stats.Rejected)
+	}
+	if stats.Skipped != 2 {
+		t.Errorf("stats.Skipped = %d, want 2", stats.Skipped)
+	}
+	if stats.Invalid != 1 {
+		t.Errorf("stats.Invalid = %d, want 1", stats.Invalid)
+	}
+	if len(stats.RejectedSamples) != 3 {
+		t.Errorf("stats.RejectedSamples = %d, want 3", len(stats.RejectedSamples))
+	}
+	// Check samples contain the rejected lines
+	found := 0
+	for _, sample := range stats.RejectedSamples {
+		if strings.HasPrefix(sample, "#") || sample == "invalid_" || sample == "localhost" {
+			found++
+		}
+	}
+	if found != 3 {
+		t.Errorf("RejectedSamples should contain all 3 rejected lines, got %d", found)
+	}
+}

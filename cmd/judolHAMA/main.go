@@ -220,8 +220,11 @@ func main() {
 	}
 
 	if !quiet {
-		fmt.Fprintf(os.Stderr, "Input: lines=%d unique=%d skipped=%d invalid=%d duplicates=%d\n",
-			stats.Lines, stats.Unique, stats.Skipped, stats.Invalid, stats.Duplicates)
+		fmt.Fprintf(os.Stderr, "Input: lines=%d unique=%d skipped=%d invalid=%d duplicates=%d rejected=%d\n",
+			stats.Lines, stats.Unique, stats.Skipped, stats.Invalid, stats.Duplicates, stats.Rejected)
+		if stats.Rejected > 0 && len(stats.RejectedSamples) > 0 {
+			fmt.Fprintf(os.Stderr, "Rejected samples: %s\n", strings.Join(stats.RejectedSamples, ", "))
+		}
 	}
 
 	if len(entries) == 0 {
