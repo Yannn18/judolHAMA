@@ -19,6 +19,7 @@ import (
 // VerdictState represents the final verdict state for a host.
 // Per PRD section 5.4 / 9:
 // - confirmed: technical family match with score >= confirmScore
+// - confirmed_archive: gambling evidence found in a Wayback snapshot of an unreachable host
 // - suspected: technical family match with score >= minScore but < confirmScore
 // - clean: no matches, page rendered normally
 // - blocked: no match but page is blocked (captcha, WAF, etc.)
@@ -33,18 +34,19 @@ import (
 type VerdictState string
 
 const (
-	StateConfirmed   VerdictState = "confirmed"
-	StateSuspected   VerdictState = "suspected"
-	StateClean       VerdictState = "clean"
-	StateBlocked     VerdictState = "blocked"
-	StateChallenge   VerdictState = "challenge"
-	StateParked      VerdictState = "parked"
-	StateNeedsRender VerdictState = "needs_render"
-	StateNonText     VerdictState = "non_text"
-	StateEmpty       VerdictState = "empty"
-	StateSinkholed   VerdictState = "sinkholed"
-	StateDead        VerdictState = "dead"
-	StateUnreachable VerdictState = "unreachable"
+	StateConfirmed        VerdictState = "confirmed"
+	StateConfirmedArchive VerdictState = "confirmed_archive"
+	StateSuspected        VerdictState = "suspected"
+	StateClean            VerdictState = "clean"
+	StateBlocked          VerdictState = "blocked"
+	StateChallenge        VerdictState = "challenge"
+	StateParked           VerdictState = "parked"
+	StateNeedsRender      VerdictState = "needs_render"
+	StateNonText          VerdictState = "non_text"
+	StateEmpty            VerdictState = "empty"
+	StateSinkholed        VerdictState = "sinkholed"
+	StateDead             VerdictState = "dead"
+	StateUnreachable      VerdictState = "unreachable"
 )
 
 // ErrKind classifies the type of fetch error for verdict determination.
@@ -136,7 +138,7 @@ func ClassifyError(err error) ErrKind {
 
 // IsPositive returns true if the verdict indicates a positive detection.
 func (v VerdictState) IsPositive() bool {
-	return v == StateConfirmed || v == StateSuspected
+	return v == StateConfirmed || v == StateConfirmedArchive || v == StateSuspected
 }
 
 // IsNegative returns true if the verdict indicates a clean/negative result.
@@ -184,8 +186,8 @@ type Verdict struct {
 	Key       string // input entry key (full URL for explicit targets, host otherwise)
 	Host      string
 	State     VerdictState
-	Score     int    // highest score among matching technical rules
-	MaxScore  int    // maximum score among all matching rules
+	Score     int // highest score among matching technical rules
+	MaxScore  int // maximum score among all matching rules
 	Matches   []MatchInfo
 	Evidence  string // path to evidence file if saved
 	FetchURL  string // URL that was fetched
@@ -203,8 +205,12 @@ type Verdict struct {
 	HopCount    int    // number of redirects (hops)
 
 	// Blocked/Challenge observability
-	Marker      string // heuristic pattern that triggered blocked/challenge (e.g., "(?i)trustpositif")
-	BodySHA256  string // SHA256 of response body (hex, for forensic correlation)
+	Marker     string // heuristic pattern that triggered blocked/challenge (e.g., "(?i)trustpositif")
+	BodySHA256 string // SHA256 of response body (hex, for forensic correlation)
+
+	// Archive fallback evidence (state confirmed_archive)
+	ArchiveSnapshot string // Wayback snapshot timestamp (RFC3339 UTC)
+	ArchiveURL      string // raw Wayback snapshot URL
 }
 
 // DetermineVerdict determines the verdict for a host based on fetch results and rule matches.
@@ -272,29 +278,11 @@ func DetermineVerdict(
 	// Collect all matches from all profiles
 	var allMatches []MatchInfo
 	for profile, profileMatches := range matches {
-		for _, m := range profileMatches {
-			// Extract pattern ID from matched strings
-			patternID := ""
-			if len(m.Strings) > 0 {
-				patternID = m.Strings[0].Identifier
-			}
-
-			// Use rule info from engine.Rule
-			ruleID := m.Rule.Identifier
-			family := m.Rule.Family
-			score := m.Score
-
-			matchInfo := MatchInfo{
-				Rule:      ruleID,
-				Matched:   true,
-				Profile:   profile,
-				PatternID: patternID,
-				Score:     score,
-				Family:    family,
-			}
-			allMatches = append(allMatches, matchInfo)
-			if score > v.MaxScore {
-				v.MaxScore = score
+		infos := MatchInfosFromEngine(profileMatches, profile)
+		allMatches = append(allMatches, infos...)
+		for _, info := range infos {
+			if info.Score > v.MaxScore {
+				v.MaxScore = info.Score
 			}
 		}
 	}
@@ -415,66 +403,23 @@ func DetermineVerdict(
 		return v
 	}
 
-	// STEP 1: Filter matches by minScore and remote applicability
-	var consideredMatches []MatchInfo
-	for _, match := range allMatches {
-		family := rules.Family(match.Family)
-		if rules.CanApplyRemotely(family) && match.Score >= config.MinScore {
-			consideredMatches = append(consideredMatches, match)
-		}
-	}
-
-	// If no considered matches, fall through to clean
-	if len(consideredMatches) == 0 {
+	// STEP 1-3: Filter, score, and determine the base state from matches.
+	eval := evaluateMatches(allMatches, config)
+	if !eval.hasConsidered {
 		v.State = StateClean
 		v.Reason = "clean"
 		return v
 	}
 
-	// STEP 2: Compute best, techs, kws, distinctKw
-	best := 0
-	var techs []MatchInfo
-	var kws []MatchInfo
-	kwRuleNames := make(map[string]bool)
-
-	for _, match := range consideredMatches {
-		if match.Score > best {
-			best = match.Score
-		}
-		family := rules.Family(match.Family)
-		if rules.IsTechnicalFamily(family) && rules.CanApplyRemotely(family) {
-			techs = append(techs, match)
-		}
-		if family == rules.FamilyKeywords && rules.CanApplyRemotely(family) {
-			kws = append(kws, match)
-			kwRuleNames[match.Rule] = true
-		}
-	}
-	distinctKw := len(kwRuleNames)
-
-	// v.MaxScore was already set to max of ALL matches during collection
-	// v.Score should be best among considered matches (0 if no considered matches)
-	v.Score = best
-
-	// STEP 3: Determine base state
-	confirmed := false
-	if best >= config.ConfirmScore {
-		confirmed = true
-		v.Reason = "score_above_confirm"
-	} else if len(techs) > 0 && len(kws) > 0 {
-		confirmed = true
-		v.Reason = "technical_plus_keyword"
-	} else if distinctKw >= 3 {
-		confirmed = true
-		v.Reason = "three_keyword_rules"
-	}
-
-	if confirmed {
+	// v.MaxScore was already set to max of ALL matches during collection.
+	// v.Score is the best among considered matches.
+	v.Score = eval.score
+	if eval.confirmed {
 		v.State = StateConfirmed
 	} else {
 		v.State = StateSuspected
-		v.Reason = "score_above_min"
 	}
+	v.Reason = eval.reason
 
 	// STEP 4: Cloaking detection and promotion
 	cloaking := detectCloaking(fetchResults, matches)
@@ -488,6 +433,136 @@ func DetermineVerdict(
 		}
 	}
 
+	return v
+}
+
+// MatchInfosFromEngine converts engine matches into verdict MatchInfo values.
+// profile records which fetch profile (or "archive") produced the match.
+func MatchInfosFromEngine(matches []engine.Match, profile string) []MatchInfo {
+	if len(matches) == 0 {
+		return nil
+	}
+	infos := make([]MatchInfo, 0, len(matches))
+	for _, m := range matches {
+		patternID := ""
+		if len(m.Strings) > 0 {
+			patternID = m.Strings[0].Identifier
+		}
+		infos = append(infos, MatchInfo{
+			Rule:      m.Rule.Identifier,
+			Matched:   true,
+			Profile:   profile,
+			PatternID: patternID,
+			Score:     m.Score,
+			Family:    m.Rule.Family,
+		})
+	}
+	return infos
+}
+
+// matchEvaluation is the shared scoring result for live and archived content.
+type matchEvaluation struct {
+	score         int
+	confirmed     bool
+	hasConsidered bool
+	reason        string
+}
+
+// evaluateMatches applies the PRD FR4 scoring rules to a set of matches:
+//   - only remotely applicable matches with score >= minScore are considered
+//   - confirmed if best >= confirmScore, technical+keyword, or >= 3 keyword rules
+func evaluateMatches(allMatches []MatchInfo, config VerdictConfig) matchEvaluation {
+	var considered []MatchInfo
+	for _, match := range allMatches {
+		family := rules.Family(match.Family)
+		if rules.CanApplyRemotely(family) && match.Score >= config.MinScore {
+			considered = append(considered, match)
+		}
+	}
+	if len(considered) == 0 {
+		return matchEvaluation{reason: "clean"}
+	}
+
+	best := 0
+	technical := 0
+	keyword := 0
+	kwRuleNames := make(map[string]bool)
+
+	for _, match := range considered {
+		if match.Score > best {
+			best = match.Score
+		}
+		family := rules.Family(match.Family)
+		if rules.IsTechnicalFamily(family) && rules.CanApplyRemotely(family) {
+			technical++
+		}
+		if family == rules.FamilyKeywords && rules.CanApplyRemotely(family) {
+			keyword++
+			kwRuleNames[match.Rule] = true
+		}
+	}
+
+	eval := matchEvaluation{score: best, hasConsidered: true}
+	switch {
+	case best >= config.ConfirmScore:
+		eval.confirmed = true
+		eval.reason = "score_above_confirm"
+	case technical > 0 && keyword > 0:
+		eval.confirmed = true
+		eval.reason = "technical_plus_keyword"
+	case len(kwRuleNames) >= 3:
+		eval.confirmed = true
+		eval.reason = "three_keyword_rules"
+	default:
+		eval.reason = "score_above_min"
+	}
+	return eval
+}
+
+// ArchiveEvidence describes the Wayback snapshot that produced archived matches.
+type ArchiveEvidence struct {
+	SnapshotTime string // RFC3339 UTC timestamp of the snapshot
+	SnapshotURL  string // raw Wayback snapshot URL
+	Body         string // snapshot body, for SHA-256 evidence
+}
+
+// DetermineArchiveVerdict returns a confirmed_archive verdict when matches found
+// in an archived snapshot meet the same confirmation bar as live content.
+// It returns nil when the archive does not provide enough evidence, so callers
+// keep the host's original (unreachable) verdict.
+func DetermineArchiveVerdict(
+	key string,
+	host string,
+	matches []MatchInfo,
+	evidence ArchiveEvidence,
+	config VerdictConfig,
+) *Verdict {
+	eval := evaluateMatches(matches, config)
+	if !eval.hasConsidered || !eval.confirmed {
+		return nil
+	}
+
+	v := &Verdict{
+		Key:             key,
+		Host:            host,
+		State:           StateConfirmedArchive,
+		Score:           eval.score,
+		MaxScore:        eval.score,
+		Matches:         matches,
+		Reason:          "archive_" + eval.reason,
+		Timestamp:       time.Now().UTC().Format(time.RFC3339),
+		ArchiveSnapshot: evidence.SnapshotTime,
+		ArchiveURL:      evidence.SnapshotURL,
+	}
+	for _, match := range matches {
+		if match.Score > v.MaxScore {
+			v.MaxScore = match.Score
+		}
+	}
+	if evidence.Body != "" {
+		v.BodySize = len(evidence.Body)
+		v.BodySHA256 = computeSHA256(evidence.Body)
+	}
 	return v
 }
 

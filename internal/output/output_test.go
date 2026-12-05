@@ -617,6 +617,44 @@ func TestCheckRulesOutput(t *testing.T) {
 	}
 }
 
+func TestJSONLWriter_ArchiveFields(t *testing.T) {
+	tmpDir := t.TempDir()
+	path := filepath.Join(tmpDir, "archive.jsonl")
+
+	writer, err := NewJSONLWriter(path, false)
+	if err != nil {
+		t.Fatalf("NewJSONLWriter failed: %v", err)
+	}
+
+	v := makeTestVerdict("example.com", "confirmed_archive", 90, 90, false)
+	v.ArchiveSnapshot = "2024-01-02T03:04:05Z"
+	v.ArchiveURL = "https://web.archive.org/web/20240102030405id_/http://example.com/"
+	if err := writer.Write(v); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	var parsed JSONLVerdict
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("Unmarshal failed: %v", err)
+	}
+	if parsed.State != "confirmed_archive" {
+		t.Errorf("State = %q, want confirmed_archive", parsed.State)
+	}
+	if parsed.ArchiveSnapshot != v.ArchiveSnapshot {
+		t.Errorf("ArchiveSnapshot = %q, want %q", parsed.ArchiveSnapshot, v.ArchiveSnapshot)
+	}
+	if parsed.ArchiveURL != v.ArchiveURL {
+		t.Errorf("ArchiveURL = %q, want %q", parsed.ArchiveURL, v.ArchiveURL)
+	}
+}
+
 func TestEscapeCSV(t *testing.T) {
 	tests := []struct {
 		input    string
