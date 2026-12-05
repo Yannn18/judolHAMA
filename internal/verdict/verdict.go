@@ -2,7 +2,9 @@ package verdict
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -193,12 +195,16 @@ type Verdict struct {
 	Cloaking  bool   // true if cloaking was detected (one profile matches, another doesn't)
 
 	// Observability fields
-	Reason     string // what decided the state (e.g., "matches", "cloaking", "non_text", "403_blocked")
-	HTTPStatus int    // HTTP status code from the fetch
-	BodySize   int    // response body size in bytes
+	Reason      string // what decided the state (e.g., "matches", "cloaking", "non_text", "403_blocked")
+	HTTPStatus  int    // HTTP status code from the fetch
+	BodySize    int    // response body size in bytes
 	ContentType string // Content-Type header
-	FinalURL   string // final URL after redirects
-	HopCount   int    // number of redirects (hops)
+	FinalURL    string // final URL after redirects
+	HopCount    int    // number of redirects (hops)
+
+	// Blocked/Challenge observability
+	Marker      string // heuristic pattern that triggered blocked/challenge (e.g., "(?i)trustpositif")
+	BodySHA256  string // SHA256 of response body (hex, for forensic correlation)
 }
 
 // DetermineVerdict determines the verdict for a host based on fetch results and rule matches.
@@ -214,6 +220,8 @@ func DetermineVerdict(
 	fetchResults map[string]*fetch.FetchResult,
 	matches map[string][]engine.Match, // profile -> matches
 	pageKind string, // from page.DetectKind: clean, blocked, challenge, parked, needs_render, etc.
+	markerHits []string, // patterns that matched for blocked/challenge/parked
+	body string, // response body for SHA256 computation
 	config VerdictConfig,
 ) *Verdict {
 	v := &Verdict{
@@ -380,10 +388,22 @@ func DetermineVerdict(
 	case "blocked":
 		v.State = StateBlocked
 		v.Reason = "page_blocked"
+		if len(markerHits) > 0 {
+			v.Marker = markerHits[0]
+		}
+		if body != "" {
+			v.BodySHA256 = computeSHA256(body)
+		}
 		return v
 	case "challenge":
 		v.State = StateChallenge
 		v.Reason = "page_challenge"
+		if len(markerHits) > 0 {
+			v.Marker = markerHits[0]
+		}
+		if body != "" {
+			v.BodySHA256 = computeSHA256(body)
+		}
 		return v
 	case "parked":
 		v.State = StateParked
@@ -511,4 +531,10 @@ func detectCloaking(fetchResults map[string]*fetch.FetchResult, matches map[stri
 func FormatVerdict(v *Verdict) string {
 	return fmt.Sprintf("%s\t%s\tscore=%d\tmax_score=%d\tmatches=%d",
 		v.Host, v.State, v.Score, v.MaxScore, len(v.Matches))
+}
+
+// computeSHA256 returns the SHA256 hash of the input string as a hex string.
+func computeSHA256(s string) string {
+	hash := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(hash[:])
 }

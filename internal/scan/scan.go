@@ -112,7 +112,7 @@ func ScanHost(ctx context.Context, key, host, explicitURL string, fetcher Fetche
 			fetchResultsStr[string(profile)] = result
 		}
 
-		v := verdict.DetermineVerdict(key, host, fetchResultsStr, nil, pageKind, verdict.VerdictConfig{
+		v := verdict.DetermineVerdict(key, host, fetchResultsStr, nil, pageKind, nil, "", verdict.VerdictConfig{
 			MinScore:     config.MinScore,
 			ConfirmScore: config.ConfirmScore,
 		})
@@ -171,11 +171,15 @@ func ScanHost(ctx context.Context, key, host, explicitURL string, fetcher Fetche
 	// Analyze page content from browser profile (default)
 	var pageKind string
 	var scriptURLs []string
+	var markerHits []string
+	var pageBody string
 	browserResult := fetchResults[fetch.ProfileBrowser]
 	if browserResult != nil && browserResult.Error == nil && browserResult.Body != "" {
 		analysis := page.Analyze([]byte(browserResult.Body), browserResult.ContentType, targetURL, markers)
 		pageKind = string(analysis.Kind)
 		scriptURLs = analysis.ScriptURLs
+		markerHits = analysis.MarkerHits
+		pageBody = browserResult.Body
 	} else if browserResult != nil && browserResult.Error == fetch.ErrNonTextContent {
 		pageKind = "non_text"
 	} else if browserResult != nil && browserResult.Error == nil && browserResult.Body == "" {
@@ -247,7 +251,7 @@ func ScanHost(ctx context.Context, key, host, explicitURL string, fetcher Fetche
 		fetchResultsStr[string(profile)] = result
 	}
 
-	v := verdict.DetermineVerdict(key, host, fetchResultsStr, matches, pageKind, verdictConfig)
+	v := verdict.DetermineVerdict(key, host, fetchResultsStr, matches, pageKind, markerHits, pageBody, verdictConfig)
 	v.FetchURL = finalFetchURL
 
 	// Save evidence if configured

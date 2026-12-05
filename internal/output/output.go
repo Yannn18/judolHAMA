@@ -122,6 +122,9 @@ func (w *JSONLWriter) Write(v *verdict.Verdict) error {
 		ContentType:  v.ContentType,
 		FinalURL:     v.FinalURL,
 		HopCount:     v.HopCount,
+		// Blocked/Challenge observability
+		Marker:     v.Marker,
+		BodySHA256: v.BodySHA256,
 	}
 
 	data, err := json.Marshal(output)
@@ -161,6 +164,10 @@ type JSONLVerdict struct {
 	ContentType string `json:"content_type,omitempty"`
 	FinalURL    string `json:"final_url,omitempty"`
 	HopCount    int    `json:"hop_count,omitempty"`
+
+	// Blocked/Challenge observability
+	Marker     string `json:"marker,omitempty"`      // heuristic pattern that triggered blocked/challenge
+	BodySHA256 string `json:"body_sha256,omitempty"` // SHA256 of response body for forensic correlation
 }
 
 // JSONLRuleMatch represents a rule match in JSONL output.

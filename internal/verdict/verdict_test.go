@@ -786,7 +786,7 @@ func TestDetermineVerdictTable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := DetermineVerdict("test.example.com", "test.example.com", tt.fetchResults, tt.matches, tt.pageKind, tt.config)
+			v := DetermineVerdict("test.example.com", "test.example.com", tt.fetchResults, tt.matches, tt.pageKind, nil, "", tt.config)
 
 			if v.State != tt.wantState {
 				t.Errorf("State = %v, want %v", v.State, tt.wantState)
@@ -1040,7 +1040,7 @@ func TestDetermineVerdict_CloakingPromotionDependsOnDetectCloaking(t *testing.T)
 	config := DefaultVerdictConfig()
 
 	// With normal detectCloaking (returns true for this scenario), should be confirmed
-	v := DetermineVerdict(host, host, fetchResults, matches, "clean", config)
+	v := DetermineVerdict(host, host, fetchResults, matches, "clean", nil, "", config)
 	if v.State != StateConfirmed {
 		t.Errorf("With detectCloaking enabled: State = %v, want %v (confirmed)", v.State, StateConfirmed)
 	}
@@ -1292,4 +1292,138 @@ func TestClassifyError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDetermineVerdict_BlockedChallengeMarkers tests that marker and body_sha256
+// are populated for blocked and challenge states.
+func TestDetermineVerdict_BlockedChallengeMarkers(t *testing.T) {
+	// Test blocked state with marker
+	t.Run("blocked_with_marker", func(t *testing.T) {
+		body := "This site is blocked by TrustPositif due to government regulation"
+		fetchResults := map[string]*fetch.FetchResult{
+			"browser": {StatusCode: 200, Body: body, Error: nil},
+		}
+		markerHits := []string{`(?i)trustpositif`}
+
+		v := DetermineVerdict("example.com", "example.com", fetchResults, nil, "blocked", markerHits, body, DefaultVerdictConfig())
+
+		if v.State != StateBlocked {
+			t.Errorf("State = %v, want %v", v.State, StateBlocked)
+		}
+		if v.Marker != "(?i)trustpositif" {
+			t.Errorf("Marker = %q, want %q", v.Marker, "(?i)trustpositif")
+		}
+		// Verify body_sha256 is computed correctly
+		expectedHash := computeSHA256(body)
+		if v.BodySHA256 != expectedHash {
+			t.Errorf("BodySHA256 = %q, want %q", v.BodySHA256, expectedHash)
+		}
+		if v.BodySHA256 == "" {
+			t.Error("BodySHA256 should not be empty")
+		}
+	})
+
+	// Test challenge state with marker
+	t.Run("challenge_with_marker", func(t *testing.T) {
+		body := "Checking your browser before accessing. Ray ID: 12345. Please wait."
+		fetchResults := map[string]*fetch.FetchResult{
+			"browser": {StatusCode: 200, Body: body, Error: nil},
+		}
+		markerHits := []string{`(?i)ray\s+id:`}
+
+		v := DetermineVerdict("example.com", "example.com", fetchResults, nil, "challenge", markerHits, body, DefaultVerdictConfig())
+
+		if v.State != StateChallenge {
+			t.Errorf("State = %v, want %v", v.State, StateChallenge)
+		}
+		if v.Marker != `(?i)ray\s+id:` {
+			t.Errorf("Marker = %q, want %q", v.Marker, `(?i)ray\s+id:`)
+		}
+		expectedHash := computeSHA256(body)
+		if v.BodySHA256 != expectedHash {
+			t.Errorf("BodySHA256 = %q, want %q", v.BodySHA256, expectedHash)
+		}
+	})
+
+	// Test blocked state without marker hits (fallback)
+	t.Run("blocked_without_marker", func(t *testing.T) {
+		body := "Access denied"
+		fetchResults := map[string]*fetch.FetchResult{
+			"browser": {StatusCode: 200, Body: body, Error: nil},
+		}
+
+		v := DetermineVerdict("example.com", "example.com", fetchResults, nil, "blocked", nil, body, DefaultVerdictConfig())
+
+		if v.State != StateBlocked {
+			t.Errorf("State = %v, want %v", v.State, StateBlocked)
+		}
+		if v.Marker != "" {
+			t.Errorf("Marker = %q, want empty", v.Marker)
+		}
+		expectedHash := computeSHA256(body)
+		if v.BodySHA256 != expectedHash {
+			t.Errorf("BodySHA256 = %q, want %q", v.BodySHA256, expectedHash)
+		}
+	})
+
+	// Test challenge state without marker hits
+	t.Run("challenge_without_marker", func(t *testing.T) {
+		body := "Please verify you are human"
+		fetchResults := map[string]*fetch.FetchResult{
+			"browser": {StatusCode: 200, Body: body, Error: nil},
+		}
+
+		v := DetermineVerdict("example.com", "example.com", fetchResults, nil, "challenge", nil, body, DefaultVerdictConfig())
+
+		if v.State != StateChallenge {
+			t.Errorf("State = %v, want %v", v.State, StateChallenge)
+		}
+		if v.Marker != "" {
+			t.Errorf("Marker = %q, want empty", v.Marker)
+		}
+		expectedHash := computeSHA256(body)
+		if v.BodySHA256 != expectedHash {
+			t.Errorf("BodySHA256 = %q, want %q", v.BodySHA256, expectedHash)
+		}
+	})
+
+	// Test that other states don't have marker/body_sha256
+	t.Run("clean_no_marker", func(t *testing.T) {
+		body := "Normal page content"
+		fetchResults := map[string]*fetch.FetchResult{
+			"browser": {StatusCode: 200, Body: body, Error: nil},
+		}
+
+		v := DetermineVerdict("example.com", "example.com", fetchResults, nil, "clean", nil, body, DefaultVerdictConfig())
+
+		if v.State != StateClean {
+			t.Errorf("State = %v, want %v", v.State, StateClean)
+		}
+		if v.Marker != "" {
+			t.Errorf("Marker = %q, want empty for clean", v.Marker)
+		}
+		if v.BodySHA256 != "" {
+			t.Errorf("BodySHA256 = %q, want empty for clean", v.BodySHA256)
+		}
+	})
+
+	// Test parked state (should not have marker/body_sha256 per requirement)
+	t.Run("parked_no_marker", func(t *testing.T) {
+		body := "This domain is for sale"
+		fetchResults := map[string]*fetch.FetchResult{
+			"browser": {StatusCode: 200, Body: body, Error: nil},
+		}
+
+		v := DetermineVerdict("example.com", "example.com", fetchResults, nil, "parked", nil, body, DefaultVerdictConfig())
+
+		if v.State != StateParked {
+			t.Errorf("State = %v, want %v", v.State, StateParked)
+		}
+		if v.Marker != "" {
+			t.Errorf("Marker = %q, want empty for parked", v.Marker)
+		}
+		if v.BodySHA256 != "" {
+			t.Errorf("BodySHA256 = %q, want empty for parked", v.BodySHA256)
+		}
+	})
 }
