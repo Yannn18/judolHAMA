@@ -170,7 +170,7 @@ func NewFetcher(config FetcherConfig) *Fetcher {
 	transport := &http.Transport{
 		Proxy:                 nil,    // No env proxy - prevent proxy bypass
 		DialContext:           dialer, // Will be replaced with ssrfGuardedDialer
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     false,  // Disable HTTP/2 to avoid "Unsolicited response received on idle HTTP channel" logs
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
