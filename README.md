@@ -8,7 +8,8 @@ A Go CLI tool that reads domains/subdomains/URLs from a file or stdin, fetches e
 - **Fetch**: HTTPS-first with HTTP fallback, 3 User-Agent profiles (Browser, Googlebot, Mobile-Google) for cloaking detection
 - **Security**: SSRF-guarded dialer (blocks private/reserved/CGNAT/link-local/loopback), body size caps, redirect caps, textual content only
 - **YARA**: Classic YARA via `github.com/hillu/go-yara/v4` with system libyara-dev 4.6.0; `noyara` build tag for testing without cgo
-- **Verdicts**: 12 states (confirmed, suspected, clean, blocked, challenge, parked, needs_render, non_text, empty, sinkholed, dead, unreachable) with score bands
+- **Verdicts**: 13 states (confirmed, confirmed_archive, suspected, clean, blocked, challenge, parked, needs_render, non_text, empty, sinkholed, dead, unreachable) with score bands
+- **Archive fallback**: `--archive-fallback` scans the latest Wayback snapshot of an unreachable host; confirmed gambling evidence yields `confirmed_archive` with the snapshot date/URL
 - **Output**: JSONL (one per host) with matched rules, strings, offsets, SHA-256; optional CSV summary; resumable with `--resume`
 - **Evidence**: Saves bodies for confirmed/suspected hosts to `--evidence-dir`
 - **Concurrency**: Worker pool with configurable concurrency and global rate limiting
@@ -62,6 +63,8 @@ Options:
   --no-http-fallback       Disable HTTP fallback after HTTPS
   --blockpage-ip strings   Block page IPs to treat as sinkholed
   --markers string         Custom page markers file
+  --archive-fallback       Check latest Wayback snapshot for unreachable hosts
+  --archive-timeout duration  Per-request timeout for archive lookups (default 15s)
   --js-max int             Max same-host script files to fetch (default 0)
   --yara-timeout duration  Per-scan YARA timeout (default 10s)
   --check-rules            Compile rules and exit
@@ -86,6 +89,7 @@ Options:
 | State | Meaning |
 |-------|---------|
 | `confirmed` | Score ≥ 80, or technical+keyword match, or ≥3 keyword rules, or cloaking promotion |
+| `confirmed_archive` | Live host unreachable, but the latest Wayback snapshot confirms gambling (requires `--archive-fallback`); `archive_snapshot` records the snapshot date |
 | `suspected` | Score 60-79, keyword-only below confirm threshold |
 | `clean` | Normal page, no qualifying match |
 | `blocked` | Government/ISP block page detected |

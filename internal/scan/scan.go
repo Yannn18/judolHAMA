@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"judolHAMA/internal/archive"
 	"judolHAMA/internal/engine"
 	"judolHAMA/internal/fetch"
 	"judolHAMA/internal/input"
@@ -39,7 +40,8 @@ type ScanConfig struct {
 	EvidenceDir    string
 	Limit          int
 	Quiet          bool
-	DebugFetch     bool // print per-profile fetch status/size/final URL
+	DebugFetch     bool            // print per-profile fetch status/size/final URL
+	Archive        archive.Fetcher // optional Wayback fallback for unreachable hosts
 	Progress       func(scanned, total int)
 	ResultHandler  func(*Result) error
 }
@@ -117,6 +119,15 @@ func ScanHost(ctx context.Context, key, host, explicitURL string, fetcher Fetche
 			ConfirmScore: config.ConfirmScore,
 		})
 		v.FetchURL = targetURL
+
+		// A temporarily unreachable host may still be provably gambling from
+		// its last archived snapshot.
+		if v.State == verdict.StateUnreachable {
+			if archived := archiveFallback(ctx, key, host, eng, config); archived != nil {
+				archived.FetchURL = targetURL
+				v = archived
+			}
+		}
 
 		return &Result{
 			Host:     host,
@@ -254,6 +265,15 @@ func ScanHost(ctx context.Context, key, host, explicitURL string, fetcher Fetche
 	v := verdict.DetermineVerdict(key, host, fetchResultsStr, matches, pageKind, markerHits, pageBody, verdictConfig)
 	v.FetchURL = finalFetchURL
 
+	// A host can be unreachable via a non-2xx status or a transport error that
+	// only surfaced after all profiles were tried; try the archive in that case.
+	if v.State == verdict.StateUnreachable {
+		if archived := archiveFallback(ctx, key, host, eng, config); archived != nil {
+			archived.FetchURL = finalFetchURL
+			v = archived
+		}
+	}
+
 	// Save evidence if configured
 	if config.EvidenceDir != "" && (v.State == verdict.StateConfirmed || v.State == verdict.StateSuspected) {
 		// Save evidence for each profile that matched
@@ -283,6 +303,51 @@ func ScanHost(ctx context.Context, key, host, explicitURL string, fetcher Fetche
 		FetchURL: finalFetchURL,
 		Error:    nil,
 	}
+}
+
+// archiveFallback scans the latest Wayback snapshot for a host that could not be
+// reached live. It returns nil when there is no snapshot, the lookup fails, or
+// the archived content does not meet the confirmation bar; callers then keep the
+// original verdict. No fetch is made to the host itself.
+func archiveFallback(ctx context.Context, key, host string, eng engine.Engine, config ScanConfig) *verdict.Verdict {
+	if config.Archive == nil {
+		return nil
+	}
+
+	snap, err := config.Archive.Latest(ctx, host)
+	if err != nil || snap == nil || len(snap.Body) == 0 {
+		return nil
+	}
+
+	matches, err := eng.Scan(snap.Body)
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+
+	infos := verdict.MatchInfosFromEngine(matches, "archive")
+	v := verdict.DetermineArchiveVerdict(key, host, infos, verdict.ArchiveEvidence{
+		SnapshotTime: snap.Date(),
+		SnapshotURL:  snap.URL,
+		Body:         string(snap.Body),
+	}, verdict.VerdictConfig{
+		MinScore:     config.MinScore,
+		ConfirmScore: config.ConfirmScore,
+	})
+	if v == nil {
+		return nil
+	}
+
+	// Archived evidence is saved under the "archive" profile so reviewers can
+	// inspect exactly what the snapshot contained.
+	if config.EvidenceDir != "" {
+		if path := output.SaveEvidence(config.EvidenceDir, host, &fetch.FetchResult{
+			Body:    string(snap.Body),
+			Profile: fetch.Profile("archive"),
+		}); path != "" {
+			v.Evidence = path
+		}
+	}
+	return v
 }
 
 // Run runs the scanner with the given configuration.

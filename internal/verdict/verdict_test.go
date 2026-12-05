@@ -27,6 +27,7 @@ func TestVerdictStateMethods(t *testing.T) {
 		isError        bool
 	}{
 		{StateConfirmed, true, false, false, false},
+		{StateConfirmedArchive, true, false, false, false},
 		{StateSuspected, true, false, false, false},
 		{StateClean, false, true, false, false},
 		{StateBlocked, false, false, true, false},

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"judolHAMA/internal/archive"
 	"judolHAMA/internal/engine"
 	"judolHAMA/internal/input"
 	"judolHAMA/internal/output"
@@ -51,6 +52,8 @@ func main() {
 		debugFetch     bool
 		showVersion    bool
 		allowPrivate   bool
+		archiveFB      bool
+		archiveTimeout string
 	)
 
 	flag.StringVar(&inputFile, "i", "-", "Input file (use - for stdin)")
@@ -82,6 +85,8 @@ func main() {
 	flag.BoolVar(&debugFetch, "debug-fetch", false, "Print per-profile fetch status/size/final URL")
 	flag.BoolVar(&showVersion, "version", false, "Show version and exit")
 	flag.BoolVar(&allowPrivate, "allow-private", false, "Allow private IP addresses (for testing only)")
+	flag.BoolVar(&archiveFB, "archive-fallback", false, "Check the latest Wayback snapshot for unreachable hosts (verdict confirmed_archive)")
+	flag.StringVar(&archiveTimeout, "archive-timeout", "15s", "Per-request timeout for Wayback archive lookups")
 
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [flags]\n", os.Args[0])
@@ -128,6 +133,12 @@ func main() {
 		os.Exit(2)
 	}
 
+	archiveTimeoutDur, err := time.ParseDuration(archiveTimeout)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: invalid archive-timeout: %v\n", err)
+		os.Exit(2)
+	}
+
 	// Parse profiles
 	profileList, err := scan.ParseProfiles(profiles)
 	if err != nil {
@@ -164,6 +175,15 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error loading rules: %v\n", err)
 		os.Exit(2)
+	}
+
+	// Optional Wayback fallback for unreachable hosts.
+	var archiveFetcher archive.Fetcher
+	if archiveFB {
+		archiveFetcher = archive.NewClient(archive.Config{
+			Timeout: archiveTimeoutDur,
+			MaxBody: maxBody,
+		})
 	}
 
 	// Check rules mode
@@ -344,6 +364,7 @@ func main() {
 		Limit:          limit,
 		Quiet:          quiet,
 		DebugFetch:     debugFetch,
+		Archive:        archiveFetcher,
 		Progress: func(scanned, total int) {
 			// Progress callback if needed
 		},

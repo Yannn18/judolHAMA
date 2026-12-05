@@ -117,14 +117,17 @@ func (w *JSONLWriter) Write(v *verdict.Verdict) error {
 		Warnings:          nil,
 		EvidencePath:      v.Evidence,
 		// Observability fields
-		HTTPStatus:   v.HTTPStatus,
-		BodySize:     v.BodySize,
-		ContentType:  v.ContentType,
-		FinalURL:     v.FinalURL,
-		HopCount:     v.HopCount,
+		HTTPStatus:  v.HTTPStatus,
+		BodySize:    v.BodySize,
+		ContentType: v.ContentType,
+		FinalURL:    v.FinalURL,
+		HopCount:    v.HopCount,
 		// Blocked/Challenge observability
 		Marker:     v.Marker,
 		BodySHA256: v.BodySHA256,
+		// Archive fallback evidence
+		ArchiveSnapshot: v.ArchiveSnapshot,
+		ArchiveURL:      v.ArchiveURL,
 	}
 
 	data, err := json.Marshal(output)
@@ -168,6 +171,10 @@ type JSONLVerdict struct {
 	// Blocked/Challenge observability
 	Marker     string `json:"marker,omitempty"`      // heuristic pattern that triggered blocked/challenge
 	BodySHA256 string `json:"body_sha256,omitempty"` // SHA256 of response body for forensic correlation
+
+	// Archive fallback evidence (state confirmed_archive)
+	ArchiveSnapshot string `json:"archive_snapshot,omitempty"` // Wayback snapshot timestamp (RFC3339 UTC)
+	ArchiveURL      string `json:"archive_url,omitempty"`      // raw Wayback snapshot URL
 }
 
 // JSONLRuleMatch represents a rule match in JSONL output.
