@@ -61,12 +61,16 @@ type FetcherInterface interface {
 
 // ScanHost scans a single host with all configured profiles.
 // key is the input entry key (full URL for explicit targets, host otherwise) used for resume deduplication.
-func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, eng engine.Engine, ruleSet *rules.RuleSet, markers *page.MarkerSet, config ScanConfig) *Result {
+// explicitURL is the original URL if the input was an explicit target (with scheme/path/port), empty otherwise.
+func ScanHost(ctx context.Context, key, host, explicitURL string, fetcher FetcherInterface, eng engine.Engine, ruleSet *rules.RuleSet, markers *page.MarkerSet, config ScanConfig) *Result {
 	// Try HTTPS first with sequential profile fetching
 	// Stop on terminal error (DNS, blocked IP, temporary DNS) - exactly 1 fetch attempt per host for dead/unreachable hosts
 	// Continue on other errors (try next profile)
 	// Try all profiles for cloaking detection unless terminal error
-	targetURL := "https://" + host
+	targetURL := explicitURL
+	if targetURL == "" {
+		targetURL = "https://" + host
+	}
 	fetchResults := make(map[fetch.Profile]*fetch.FetchResult)
 
 	var terminalError error
@@ -124,7 +128,8 @@ func ScanHost(ctx context.Context, key, host string, fetcher FetcherInterface, e
 
 	// If no successful fetch and no terminal error, try HTTP fallback
 	// HTTP fallback only if ALL profiles failed with non-terminal errors
-	if !hasSuccessfulFetch && !config.NoHTTPFallback {
+	// For explicit URLs, do NOT do HTTP fallback - use the URL exactly as given
+	if !hasSuccessfulFetch && !config.NoHTTPFallback && explicitURL == "" {
 		httpURL := "http://" + host
 		for _, profile := range config.Profiles {
 			result, err := fetcher.Fetch(ctx, httpURL, profile)
@@ -312,7 +317,7 @@ func Run(ctx context.Context, entries []input.InputEntry, fetcher FetcherInterfa
 			hostCtx, cancel := context.WithTimeout(ctx, config.HostTimeout)
 			defer cancel()
 
-			result := ScanHost(hostCtx, entry.Key, entry.Host, fetcher, eng, ruleSet, config.Markers, config)
+			result := ScanHost(hostCtx, entry.Key, entry.Host, entry.URL, fetcher, eng, ruleSet, config.Markers, config)
 
 			// Only suppress output if the PARENT context was explicitly cancelled.
 			// Host timeout (DeadlineExceeded) should produce an "unreachable" verdict.

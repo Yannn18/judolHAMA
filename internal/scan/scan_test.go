@@ -917,7 +917,7 @@ func TestScanHost_HTTPSToHTTPFallback(t *testing.T) {
 	ruleSet := newTestRuleSet()
 
 	ctx := context.Background()
-	result := ScanHost(ctx, host, host, fetcher, eng, ruleSet, config.Markers, config)
+	result := ScanHost(ctx, host, host, "", fetcher, eng, ruleSet, config.Markers, config)
 
 	// Per PRD FR4: keyword-only score 70 >= minScore 60 < confirmScore 80 -> suspected
 	if result.Verdict.State != verdict.StateSuspected {
@@ -957,7 +957,7 @@ func TestScanHost_NoHTTPFallback(t *testing.T) {
 	ruleSet := newTestRuleSet()
 
 	ctx := context.Background()
-	result := ScanHost(ctx, host, host, fetcher, eng, ruleSet, config.Markers, config)
+	result := ScanHost(ctx, host, host, "", fetcher, eng, ruleSet, config.Markers, config)
 
 	// Should fail because HTTPS fails and no fallback
 	if result.Verdict.State != verdict.StateUnreachable && result.Verdict.State != verdict.StateDead {
@@ -1258,7 +1258,7 @@ func TestScanHost_NXDOMAINEarlyExit(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	result := ScanHost(ctx, entry.Key, entry.Host, fakeFetcher, eng, ruleSet, config.Markers, config)
+	result := ScanHost(ctx, entry.Key, entry.Host, "", fakeFetcher, eng, ruleSet, config.Markers, config)
 
 	// Verify the result is StateDead
 	if result.Verdict.State != verdict.StateDead {
@@ -1386,7 +1386,7 @@ func TestScanHost_DNSTemporaryEarlyExit(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	result := ScanHost(ctx, entry.Key, entry.Host, fakeFetcher, eng, ruleSet, config.Markers, config)
+	result := ScanHost(ctx, entry.Key, entry.Host, "", fakeFetcher, eng, ruleSet, config.Markers, config)
 
 	// Verify the result is StateUnreachable (not StateDead like NXDOMAIN)
 	if result.Verdict.State != verdict.StateUnreachable {
@@ -1802,4 +1802,257 @@ func TestRun_ParentCancellationNoOutputForInFlightAndResume(t *testing.T) {
 	}
 
 	t.Logf("Resume run: %d results, all clean", len(results2))
+}
+
+// TestScanHost_ExplicitURL tests that explicit URL entries (with scheme/path/port)
+// are fetched exactly as given, not rewritten to https://host
+func TestScanHost_ExplicitURL(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping explicit URL test in short mode")
+	}
+
+	// Test 1: Explicit URL with path
+	t.Run("explicit_url_with_path", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Verify the request path is preserved
+			if r.URL.Path != "/custom/path" {
+				t.Errorf("Expected path /custom/path, got %s", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("<html>slot gacor gambling content</html>"))
+		}))
+		defer server.Close()
+
+		// Construct explicit entry with the full URL including path
+		// Using the server URL directly (httptest uses 127.0.0.1 which is rejected by input parser for IP literals)
+		// So we construct the entry manually to test the explicit URL handling
+		explicitURL := server.URL + "/custom/path"
+		entry := input.InputEntry{
+			Key:  explicitURL,
+			Host: "127.0.0.1", // This will be overridden by ScanHost using explicitURL
+			Raw:  explicitURL,
+			URL:  explicitURL,
+		}
+
+		config := newTestConfig()
+		config.AllowPrivate = true
+		config.Profiles = []fetch.Profile{fetch.ProfileBrowser}
+
+		fetcherConfig := fetch.FetcherConfig{
+			MaxBody:      config.MaxBody,
+			MaxRedirects: config.MaxRedirects,
+			Timeout:      10 * time.Second,
+			HostTimeout:  config.HostTimeout,
+			RateLimit:    config.RateLimit,
+			Profiles:     config.Profiles,
+			AllowPrivate: config.AllowPrivate,
+			BlockIPs:     config.BlockIPs,
+			VerifyTLS:    config.VerifyTLS,
+		}
+		fetcher := fetch.NewFetcher(fetcherConfig)
+
+		eng := newFakeEngineWithGamblingMatch()
+		defer eng.Close()
+
+		ruleSet := newTestRuleSet()
+
+		var resultHandlerMu sync.Mutex
+		var results []*Result
+		config.ResultHandler = func(r *Result) error {
+			resultHandlerMu.Lock()
+			results = append(results, r)
+			resultHandlerMu.Unlock()
+			return nil
+		}
+
+		ctx := context.Background()
+		err := Run(ctx, []input.InputEntry{entry}, fetcher, eng, ruleSet, config)
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+
+		if len(results) != 1 {
+			t.Fatalf("Expected 1 result, got %d", len(results))
+		}
+
+		result := results[0]
+
+		// Verify the fetched URL matches the explicit URL
+		if result.FetchURL != entry.URL {
+			t.Errorf("Expected FetchURL=%s, got %s", entry.URL, result.FetchURL)
+		}
+
+		// Verify state is suspected (score 70 >= minScore 60 but < confirmScore 80)
+		if result.Verdict.State != verdict.StateSuspected {
+			t.Errorf("Expected suspected state, got %s", result.Verdict.State)
+		}
+
+		t.Logf("Explicit URL with path: key=%s, url=%s, fetch_url=%s, state=%s",
+			entry.Key, entry.URL, result.FetchURL, result.Verdict.State)
+	})
+
+	// Test 2: Explicit URL with non-default port (httptest on random port)
+	t.Run("explicit_url_with_port", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Verify the request was made to the correct port (httptest assigns random port)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("<html>slot gacor gambling content</html>"))
+		}))
+		defer server.Close()
+
+		// Use the exact URL from httptest (includes random port)
+		// Construct entry directly to bypass input parser IP literal rejection
+		explicitURL := server.URL
+		entry := input.InputEntry{
+			Key:  explicitURL,
+			Host: "127.0.0.1",
+			Raw:  explicitURL,
+			URL:  explicitURL,
+		}
+
+		config := newTestConfig()
+		config.AllowPrivate = true
+		config.Profiles = []fetch.Profile{fetch.ProfileBrowser}
+
+		fetcherConfig := fetch.FetcherConfig{
+			MaxBody:      config.MaxBody,
+			MaxRedirects: config.MaxRedirects,
+			Timeout:      10 * time.Second,
+			HostTimeout:  config.HostTimeout,
+			RateLimit:    config.RateLimit,
+			Profiles:     config.Profiles,
+			AllowPrivate: config.AllowPrivate,
+			BlockIPs:     config.BlockIPs,
+			VerifyTLS:    config.VerifyTLS,
+		}
+		fetcher := fetch.NewFetcher(fetcherConfig)
+
+		eng := newFakeEngineWithGamblingMatch()
+		defer eng.Close()
+
+		ruleSet := newTestRuleSet()
+
+		var resultHandlerMu sync.Mutex
+		var results []*Result
+		config.ResultHandler = func(r *Result) error {
+			resultHandlerMu.Lock()
+			results = append(results, r)
+			resultHandlerMu.Unlock()
+			return nil
+		}
+
+		ctx := context.Background()
+		err := Run(ctx, []input.InputEntry{entry}, fetcher, eng, ruleSet, config)
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+
+		if len(results) != 1 {
+			t.Fatalf("Expected 1 result, got %d", len(results))
+		}
+
+		result := results[0]
+
+		// Verify the fetched URL matches the explicit URL (including random port)
+		if result.FetchURL != entry.URL {
+			t.Errorf("Expected FetchURL=%s, got %s", entry.URL, result.FetchURL)
+		}
+
+		// Verify state is suspected (score 70 >= minScore 60 but < confirmScore 80)
+		if result.Verdict.State != verdict.StateSuspected {
+			t.Errorf("Expected suspected state, got %s", result.Verdict.State)
+		}
+
+		t.Logf("Explicit URL with port: key=%s, url=%s, fetch_url=%s, state=%s",
+			entry.Key, entry.URL, result.FetchURL, result.Verdict.State)
+	})
+
+	// Test 3: Explicit HTTP URL should NOT be upgraded to HTTPS
+	t.Run("explicit_http_not_upgraded", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("<html>slot gacor gambling content</html>"))
+		}))
+		defer server.Close()
+
+		// Use the exact HTTP URL from httptest
+		// httptest.NewServer returns HTTP URL, so we can use it directly
+		httpURL := server.URL
+		entry := input.InputEntry{
+			Key:  httpURL,
+			Host: "127.0.0.1",
+			Raw:  httpURL,
+			URL:  httpURL,
+		}
+
+		if entry.URL == "" {
+			t.Fatal("Expected explicit URL to be set")
+		}
+		if !strings.HasPrefix(entry.URL, "http://") {
+			t.Errorf("Expected HTTP URL, got %s", entry.URL)
+		}
+
+		config := newTestConfig()
+		config.AllowPrivate = true
+		config.Profiles = []fetch.Profile{fetch.ProfileBrowser}
+
+		fetcherConfig := fetch.FetcherConfig{
+			MaxBody:      config.MaxBody,
+			MaxRedirects: config.MaxRedirects,
+			Timeout:      10 * time.Second,
+			HostTimeout:  config.HostTimeout,
+			RateLimit:    config.RateLimit,
+			Profiles:     config.Profiles,
+			AllowPrivate: config.AllowPrivate,
+			BlockIPs:     config.BlockIPs,
+			VerifyTLS:    config.VerifyTLS,
+		}
+		fetcher := fetch.NewFetcher(fetcherConfig)
+
+		eng := newFakeEngineWithGamblingMatch()
+		defer eng.Close()
+
+		ruleSet := newTestRuleSet()
+
+		var resultHandlerMu sync.Mutex
+		var results []*Result
+		config.ResultHandler = func(r *Result) error {
+			resultHandlerMu.Lock()
+			results = append(results, r)
+			resultHandlerMu.Unlock()
+			return nil
+		}
+
+		ctx := context.Background()
+		err := Run(ctx, []input.InputEntry{entry}, fetcher, eng, ruleSet, config)
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+
+		if len(results) != 1 {
+			t.Fatalf("Expected 1 result, got %d", len(results))
+		}
+
+		result := results[0]
+
+		// Verify the fetched URL is HTTP, not upgraded to HTTPS
+		if result.FetchURL != entry.URL {
+			t.Errorf("Expected FetchURL=%s, got %s", entry.URL, result.FetchURL)
+		}
+		// Check the scheme was preserved (FetchURL should start with http://)
+		if !strings.HasPrefix(result.FetchURL, "http://") {
+			t.Errorf("Expected HTTP FetchURL (starting with http://), got %s", result.FetchURL)
+		}
+
+		// Verify state is suspected (score 70 >= minScore 60 but < confirmScore 80)
+		if result.Verdict.State != verdict.StateSuspected {
+			t.Errorf("Expected suspected state, got %s", result.Verdict.State)
+		}
+
+		t.Logf("Explicit HTTP URL: key=%s, url=%s, fetch_url=%s, state=%s",
+			entry.Key, entry.URL, result.FetchURL, result.Verdict.State)
+	})
 }
